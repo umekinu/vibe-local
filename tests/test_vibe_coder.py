@@ -729,7 +729,9 @@ class TestWebFetchTool:
         mock_resp.headers = {"Content-Type": "text/html"}
         mock_resp.read.return_value = b"<html>Hello</html>"
         mock_opener.open.return_value = mock_resp
-        with mock.patch("urllib.request.build_opener", return_value=mock_opener):
+        # Bypass the DNS-based SSRF check (fail-closed without DNS, e.g. sandboxed CI)
+        with mock.patch("urllib.request.build_opener", return_value=mock_opener), \
+             mock.patch.object(vc.WebFetchTool, "_is_private_ip", return_value=False):
             self.tool.execute({"url": "http://example.com"})
             call_args = mock_opener.open.call_args
             req = call_args[0][0]
@@ -742,7 +744,8 @@ class TestWebFetchTool:
         mock_resp.headers = {"Content-Type": "text/plain"}
         mock_resp.read.return_value = b"Hello"
         mock_opener.open.return_value = mock_resp
-        with mock.patch("urllib.request.build_opener", return_value=mock_opener):
+        with mock.patch("urllib.request.build_opener", return_value=mock_opener), \
+             mock.patch.object(vc.WebFetchTool, "_is_private_ip", return_value=False):
             self.tool.execute({"url": "example.com"})
             call_args = mock_opener.open.call_args
             req = call_args[0][0]
@@ -6819,22 +6822,17 @@ class TestCriticalFixes:
         cfg.sessions_dir = tempfile.mkdtemp()
         session = vc.Session(cfg, "test system prompt")
         session.messages = [{"role": "user", "content": "test"}]
-        # Make sessions_dir read-only to force save failure
-        import stat
-        os.chmod(cfg.sessions_dir, stat.S_IRUSR | stat.S_IXUSR)
+        # Force the save to fail by making temp-file creation raise. (A read-only
+        # directory does not work when tests run as root, e.g. in containers.)
         try:
-            # Patch _save_project_index to track if it was called
             called = []
-            orig = vc.Session._save_project_index
-            vc.Session._save_project_index = staticmethod(lambda c, i: called.append(True))
-            try:
+            with mock.patch.object(vc.tempfile, "mkstemp", side_effect=OSError("disk full")), \
+                 mock.patch.object(vc.Session, "_save_project_index",
+                                   staticmethod(lambda c, i: called.append(True))):
                 session.save()
-            finally:
-                vc.Session._save_project_index = orig
             # Should NOT have been called because save itself failed
             assert len(called) == 0, "Project index should not be updated when session save fails"
         finally:
-            os.chmod(cfg.sessions_dir, stat.S_IRWXU)
             import shutil
             shutil.rmtree(cfg.sessions_dir, ignore_errors=True)
 

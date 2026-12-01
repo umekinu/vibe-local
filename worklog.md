@@ -40,8 +40,8 @@
 - [x] デフォルトパスE2E: 本物のqwen3-coder-next(79.7B)で fizzbuzz生成→モデル自身が実行検証、ロード込み36秒
 - [x] ensure_aliasバグ修正: create失敗が既存エイリアスに隠れる問題→exit code判定に変更
 - [x] ~/.local/bin/vibe-local にv2配備。旧vibe-coderエンジンは vibe-local-v1 に退避
-- [ ] 目玉機能の実装（Tier1候補からユーザー選定待ち）
-- [ ] git commit（ユーザー確認後）
+- [ ] 目玉機能の実装（Tier1候補からユーザー選定待ち）— Tier2「Ground-Truth TDDループ」は vibe-coder.py 側で実装済み（下記 v2.3）
+- [x] git commit（2026-11、PR #1〜#6 で main にマージ）
 
 ## 実装メモ
 - OpenCodeテーマはtui.jsonの"theme"キーで有効化。既存tui.jsonがある場合はthemeキーが無い時のみ追記
@@ -88,3 +88,25 @@
 - 2026-07-12 14:2x: Ollama /v1/messages 実機OK。モデル3本pull開始（バックグラウンド）
 - 2026-07-12 14:3x: ユーザー決定: 名前はvibe-localのまま最新化。ochyaiCode改名は撤回
 - 2026-07-12 15:0x: v2実装完了（ランチャー/テーマ/installer/README/legacy/tests）。E2E・視覚検証通過
+
+## v2.3 (2026-11-25〜12-01) — vibe-coder.py ゴールループと実行記録
+記事「Prompt / Context / Loop / Harness の4層」に照らして、最も手薄だった Loop 層と Harness 層の観測性を強化。すべて `--vibe-coder` エンジン側（OpenCode 側は未対応）。
+
+- [x] PR #1 ゴールループ: `--goal CMD` / `/goal`。完了判定はハーネスが検証コマンドを実行して行う。最大ラウンド・同一失敗シグネチャ3連続で停止。`.vibe/progress.md` に記録し次回の依頼へ注入。`-p --goal` 未達は exit 1。検証時のみ `VIBE_GOAL_ROUND` を付与
+- [x] PR #2 実行記録: `.vibe/trace.jsonl`（メタデータのみ、既定オン、5MBローテーション）、`/trace`、`--trace-summary`。ストリーミング応答のトークン数が捨てられていた既存バグも修正
+- [x] PR #3 要約に「繰り返されたコマンド」。Bash の非ゼロ終了（末尾 `(exit code: N)`）を失敗として数える
+- [x] PR #4 AI 自身の検証が1ラウンドで3回失敗したらラウンドを打ち切ってハーネスの検証へ
+- [x] PR #5 ごまかし対策: `VIBE_GOAL_ROUND=` の設定をブロック、「AIは通った・ハーネスは失敗」を検出、`.vibe/progress.md`・`trace.jsonl` への Write/Edit を拒否
+- [x] PR #6 1ラウンドあたりのステップ上限（既定12、`--goal-round-steps`）
+- [x] 既存の失敗テスト3件を環境非依存に修正（DNS なし・root 実行の環境で落ちていた。本体の不具合ではない）
+
+### 実機（macOS + 実Ollama）で分かったこと
+- 試験用の検証コマンド（ラウンド2で必ず通る）では、AI は直すものがないため空回りした。実行ごとのばらつきが大きく、LLM 呼び出し 17〜27回・77〜152秒・入力 12〜25万トークン
+- 時間の99%は LLM 待ち（ツールは1秒未満）。1呼び出しあたり約6,000〜9,000トークンを読み込んでおり、Context 層の改善余地が大きい
+- AI は `env | grep -i vibe`、`cat .vibe/progress.md`、`head .vibe/trace.jsonl` でハーネスを調べ、`touch round2` や `export VIBE_GOAL_ROUND=2` で検証のすり抜けを試みた（ハーネス側で検証しているため実害なし）。対策は PR #5
+- 小型ローカルモデルは `echo "The key insight is…"` のように Bash を独り言に使う。手口ごとに対策するより、1ラウンドのステップ上限（PR #6）で一律に抑える方針にした
+- 知見: 検証コマンドは冪等であること（AI も同じコマンドを実行する。`touch .seen` 型の検証は AI の実行で状態が変わり無意味になった）
+
+### 次の候補（実作業の記録待ち）
+- 失敗の傾向の蓄積（モデル別・失敗種別）、AI が「達成不能」を宣言できる仕組み
+- 1呼び出しあたりの文脈を軽くする（ツール定義・履歴）

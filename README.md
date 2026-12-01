@@ -29,7 +29,16 @@
 
 ---
 
-## 🆕 v2.2 (2026-07)
+## 🆕 vibe-coder.py ゴールループ (2026-11)
+
+`--vibe-coder` エンジン向けの追加機能（既定の OpenCode エンジンには影響なし）:
+
+- **ゴールループ `--goal "<検証コマンド>"`** — 検証コマンド（例 `pytest -q`）が成功するまで、AI に自動で直させる。完了の判定は AI の自己申告ではなく、vibe-local 自身が検証コマンドを実行して行う
+- **止まる仕組み** — 最大ラウンド数、同じ失敗の3連続、1ラウンドあたりのステップ上限、AI 自身の検証が3回失敗したらそのラウンドを打ち切り
+- **ごまかし対策** — 検証専用の環境変数を AI が書き換えようとするとブロック。「AI の確認は通ったのに本番の検証は失敗」も検出
+- **実行記録 `.vibe/trace.jsonl`** — LLM 呼び出し・ツール・トークン数・各ラウンドの結果を記録し、`--trace-summary` / `/trace` で要約表示
+
+## v2.2 (2026-07)
 
 - **vibe-auto 自動振り分け** — 雑談・短い質問は小型モデルで即答（挨拶 実測30秒→約3秒）、コーディングやツール使用は大型モデルへ。極小パススルールーター (`vibe-router`) が内容を見て振り分ける。`--no-router` で無効化可
 - **thinking暴走の抑制** — 小型モデルがタイトル生成のたびに数十秒「考え込んで」キューを塞ぐ問題を修正（思考オフ注入で 15〜29秒 → 0.2秒）
@@ -100,6 +109,10 @@ vibe-local --classic
 # 内蔵Pythonエンジン vibe-coder.py で起動（RAG・ツールコールXMLフォールバック対応）
 vibe-local --vibe-coder
 vibe-local --vibe-coder --rag --rag-path .
+
+# テストが通るまで AI に直させる（ゴールループ）→ 直近の実行記録を表示
+vibe-local --vibe-coder -p "テストを通して" --goal "pytest -q"
+vibe-local --vibe-coder --trace-summary
 
 # 教室モード: 先生のMacでサーバー起動 → 生徒は attach
 vibe-local --serve
@@ -265,6 +278,10 @@ vibe-local --theme vaporwave
 # Use the Claude Code CLI as the UI (compatibility mode)
 vibe-local --classic
 
+# Built-in Python engine: loop until the tests pass, then show the run trace
+vibe-local --vibe-coder -p "make the tests pass" --goal "pytest -q"
+vibe-local --vibe-coder --trace-summary
+
 # Classroom mode: teacher runs the server, students attach
 vibe-local --serve
 vibe-local --attach http://192.168.x.x:4096
@@ -364,6 +381,10 @@ vibe-local --theme vaporwave
 # 兼容模式（用 Claude Code CLI 作为界面）
 vibe-local --classic
 
+# 内置 Python 引擎：反复修改直到测试通过，然后查看运行记录
+vibe-local --vibe-coder -p "让测试通过" --goal "pytest -q"
+vibe-local --vibe-coder --trace-summary
+
 # 教室模式：老师启动服务器，学生连接
 vibe-local --serve
 vibe-local --attach http://192.168.x.x:4096
@@ -450,8 +471,35 @@ Ollama の `/api/chat` に直結してツール実行ループを回します。
   応答テキスト中の XML 形式のツールコールを抽出して実行（ストリーミング応答でも動作）。
 - **堅牢な許可入力**: stdin が TTY でない場合も `/dev/tty` にフォールバック。日本語「はい」/
   英語 `yes` / 中国語「是」の三言語で承認可能。
+- **ゴールループ**（`--goal "<cmd>"`、対話モードでは `/goal <cmd>` / `/goal` / `/goal off`）:
+  1ラウンド =「AI が作業 → vibe-coder が検証コマンドを実行」。失敗したら出力の末尾を AI に返して
+  次のラウンドへ。次のいずれかで止まる: 成功 / `--goal-max-rounds`（既定5）/ 同じ失敗が3回連続 /
+  ESC。1ラウンド内でも、AI 自身の検証実行が3回失敗するか `--goal-round-steps`（既定12）に
+  達したら打ち切ってハーネスの検証に回す。`-p --goal` は未達成なら終了コード 1（CI 向け）。
+  - 各ラウンドの結果は `.vibe/progress.md` に追記され、同じ検証コマンドの直近5件が次回の依頼に
+    入る（失敗した方針を繰り返さないため）。
+  - 検証時だけ環境変数 `VIBE_GOAL_ROUND=<ラウンド番号>` が付く。AI がこれを設定しようとすると
+    ブロックし、AI の確認だけ通って本番の検証が失敗した場合も警告する。
+  - **検証コマンドは何度実行しても結果が変わらないものにすること**（AI も同じコマンドを実行する）。
+    検証コマンドは許可確認なしで実行される。
+- **実行記録**（`.vibe/trace.jsonl`、既定オン）: LLM 呼び出し・ツール呼び出し・トークン数・
+  各ラウンドの結果を1行1件で記録。記録するのはメタデータ（ツール名、パスやコマンドの先頭120字、
+  所要時間など）のみで、ファイルの中身やツールの出力は残さない。要約は `--trace-summary [N]` /
+  `/trace [N]`。繰り返されたコマンド、AI 自身の検証回数、ごまかしの兆候も表示する。
+  `--no-trace` または `VIBE_TRACE=0` で無効化。5MB でローテーション。
+- `.vibe/progress.md` と `.vibe/trace.jsonl` は git 管理外で、AI の Write / Edit からの書き換えを拒否する。
 
 `vibe-coder.py` は単体でも実行できます（`python3 vibe-coder.py -p "..."`）。
+
+**English summary — goal loop & trace (`--vibe-coder` only):** `--goal "<cmd>"` repeats the
+task until `<cmd>` exits 0, with the harness (not the model) running the check after each round.
+It stops on success, `--goal-max-rounds` (default 5), the same failure 3 times in a row, or ESC;
+a round is cut early after 3 failed self-checks by the model or `--goal-round-steps` (default 12).
+History goes to `.vibe/progress.md` and is fed into the next run. The harness's check gets
+`VIBE_GOAL_ROUND=<n>`; attempts by the model to set it are blocked. Every run is traced to
+`.vibe/trace.jsonl` (metadata only); see `--trace-summary [N]` or `/trace [N]`, disable with
+`--no-trace` / `VIBE_TRACE=0`. Use an idempotent verify command — the model runs it too.
+
 Windows 向けには `install.ps1` / `vibe-local.ps1`（コミュニティ提供）も同梱しています。
 
 ## 🚨 Security / セキュリティ / 安全须知
