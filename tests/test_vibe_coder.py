@@ -10716,10 +10716,10 @@ class TestGoalRoundSteps:
 
     def test_default_and_custom_round_steps_passed_to_agent(self, tmp_path):
         agent = _FakeAgent()
-        vc.GoalLoop("true", str(tmp_path)).run(agent, "t", printer=_quiet)
+        vc.GoalLoop("true", str(tmp_path), allow_pass=True).run(agent, "t", printer=_quiet)
         assert agent.max_steps_seen == [vc.GoalLoop.DEFAULT_ROUND_STEPS]
         agent = _FakeAgent()
-        vc.GoalLoop("true", str(tmp_path), round_steps=4).run(agent, "t", printer=_quiet)
+        vc.GoalLoop("true", str(tmp_path), round_steps=4, allow_pass=True).run(agent, "t", printer=_quiet)
         assert agent.max_steps_seen == [4]
 
     def test_invalid_round_steps_fall_back(self, tmp_path):
@@ -10866,3 +10866,52 @@ class TestSubAgentTracing:
     def test_summary_run_line_shows_sub_agent_turns(self):
         ev = [{"ev": "run_end", "run": "r", "status": "round_step_limit", "steps": 1, "budget_used": 12}]
         assert "round_step_limit after 1 step(s) (+11 sub-agent turn(s))" in vc.Tracer.summarize(ev)
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: pre-check (goal already passing before any change)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalPrecheck:
+
+    def test_already_passing_stops_without_running_agent(self, tmp_path):
+        agent = _FakeAgent()
+        agent.tracer = vc.Tracer(str(tmp_path))
+        res = vc.GoalLoop("true", str(tmp_path)).run(agent, "add a new chart", printer=_quiet)
+        assert res == {"status": "already_passing", "rounds": 0}
+        assert agent.prompts == []
+        ev = vc.Tracer.load(agent.tracer.path)
+        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end"]
+        assert ev[1]["passed"] is True and ev[2]["status"] == "already_passing"
+        assert "pre-check: PASS (already passing" in vc.Tracer.summarize(ev)
+
+    def test_allow_pass_runs_anyway_without_status_block(self, tmp_path):
+        agent = _FakeAgent()
+        res = vc.GoalLoop("true", str(tmp_path), allow_pass=True).run(agent, "t", printer=_quiet)
+        assert res == {"status": "passed", "rounds": 1}
+        assert "[CURRENT STATUS]" not in agent.prompts[0]
+
+    def test_failing_precheck_output_goes_into_first_prompt(self, tmp_path):
+        agent = _FakeAgent()
+        gl = vc.GoalLoop('echo "Error: column season not found"; exit 1', str(tmp_path), max_rounds=1)
+        gl.run(agent, "t", printer=_quiet)
+        p0 = agent.prompts[0]
+        assert "[CURRENT STATUS]" in p0 and "status 1" in p0
+        assert "column season not found" in p0
+
+    def test_precheck_runs_with_round_zero(self, tmp_path):
+        agent = _FakeAgent()
+        vc.GoalLoop('echo "pre=$VIBE_GOAL_ROUND"; exit 1', str(tmp_path), max_rounds=1).run(
+            agent, "t", printer=_quiet)
+        assert "pre=0" in agent.prompts[0]
+
+    def test_precheck_not_recorded_as_a_round(self, tmp_path):
+        vc.GoalLoop("true", str(tmp_path)).run(_FakeAgent(), "t", printer=_quiet)
+        assert not (tmp_path / ".vibe" / "progress.md").exists()
+
+    def test_config_allow_pass_flag(self):
+        cfg = vc.Config()
+        assert cfg.goal_allow_pass is False
+        cfg._load_cli_args(["--goal-allow-pass"])
+        assert cfg.goal_allow_pass is True

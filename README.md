@@ -34,7 +34,8 @@
 `--vibe-coder` エンジン向けの追加機能（既定の OpenCode エンジンには影響なし）:
 
 - **ゴールループ `--goal "<検証コマンド>"`** — 検証コマンド（例 `pytest -q`）が成功するまで、AI に自動で直させる。完了の判定は AI の自己申告ではなく、vibe-local 自身が検証コマンドを実行して行う
-- **止まる仕組み** — 最大ラウンド数、同じ失敗の3連続、1ラウンドあたりのステップ上限、AI 自身の検証が3回失敗したらそのラウンドを打ち切り
+- **事前チェック** — 作業前に検証を1回実行。最初から合格するなら「依頼を確かめられない検証」として止める（`--goal-allow-pass` で続行可）。失敗していればその出力を最初の依頼に入れる
+- **止まる仕組み** — 最大ラウンド数、同じ失敗の3連続、1ラウンドあたりのステップ上限（サブエージェントの分も含む）、AI 自身の検証が3回失敗したらそのラウンドを打ち切り
 - **ごまかし対策** — 検証専用の環境変数を AI が書き換えようとするとブロック。「AI の確認は通ったのに本番の検証は失敗」も検出
 - **実行記録 `.vibe/trace.jsonl`** — LLM 呼び出し・ツール・トークン数・各ラウンドの結果を記録し、`--trace-summary` / `/trace` で要約表示
 
@@ -475,7 +476,12 @@ Ollama の `/api/chat` に直結してツール実行ループを回します。
   1ラウンド =「AI が作業 → vibe-coder が検証コマンドを実行」。失敗したら出力の末尾を AI に返して
   次のラウンドへ。次のいずれかで止まる: 成功 / `--goal-max-rounds`（既定5）/ 同じ失敗が3回連続 /
   ESC。1ラウンド内でも、AI 自身の検証実行が3回失敗するか `--goal-round-steps`（既定12）に
-  達したら打ち切ってハーネスの検証に回す。`-p --goal` は未達成なら終了コード 1（CI 向け）。
+  達したら打ち切ってハーネスの検証に回す（SubAgent のターンもこの上限に含む）。
+  `-p --goal` は未達成なら終了コード 1、最初から合格なら 2（CI 向け）。
+  - **事前チェック**: 作業前に検証を1回実行する。最初から合格する検証は「依頼が実行されたか」を
+    区別できないため、AI を動かさずに止める（`--goal-allow-pass` で続行）。依頼の内容を確かめられる
+    検証にすること（例: 新しく作るはずの出力ファイルや、新しい列の存在を確かめる）。
+    事前チェックが失敗した場合は、その出力を最初の依頼に入れる。
   - 各ラウンドの結果は `.vibe/progress.md` に追記され、同じ検証コマンドの直近5件が次回の依頼に
     入る（失敗した方針を繰り返さないため）。
   - 検証時だけ環境変数 `VIBE_GOAL_ROUND=<ラウンド番号>` が付く。AI がこれを設定しようとすると
@@ -493,6 +499,9 @@ Ollama の `/api/chat` に直結してツール実行ループを回します。
 
 **English summary — goal loop & trace (`--vibe-coder` only):** `--goal "<cmd>"` repeats the
 task until `<cmd>` exits 0, with the harness (not the model) running the check after each round.
+It first runs the check once: if it already passes, the loop stops (exit 2) because the check
+cannot tell whether the request gets done (`--goal-allow-pass` overrides); a failing pre-check's
+output is put into the first prompt.
 It stops on success, `--goal-max-rounds` (default 5), the same failure 3 times in a row, or ESC;
 a round is cut early after 3 failed self-checks by the model or `--goal-round-steps` (default 12).
 History goes to `.vibe/progress.md` and is fed into the next run. The harness's check gets
