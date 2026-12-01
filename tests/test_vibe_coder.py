@@ -11059,3 +11059,56 @@ class TestGoalFileReport:
         lines = []
         gl.report_file_changes(None, None, lines.append)
         assert "skipped" in lines[0]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Context breakdown (what each LLM call reads)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestContextBreakdown:
+
+    def test_splits_by_role_and_counts_tool_calls_and_schemas(self):
+        msgs = [
+            {"role": "system", "content": "S" * 100},
+            {"role": "user", "content": "U" * 10},
+            {"role": "assistant", "content": "A" * 5,
+             "tool_calls": [{"id": "1", "function": {"name": "Read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "T" * 300},
+            {"role": "tool", "tool_call_id": "2", "content": "T" * 50},
+        ]
+        tools = [{"type": "function", "function": {"name": "Read"}}]
+        c = vc.context_breakdown(msgs, tools)
+        assert c["system"] == 100 and c["user"] == 10 and c["tool_results"] == 350
+        assert c["assistant"] > 5          # text + serialized tool call
+        assert c["tools"] == len(json.dumps(tools)) and c["n_tools"] == 1
+        assert c["max_tool_result"] == 300 and c["n_msgs"] == 5
+
+    def test_multipart_images_not_counted(self):
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "abc"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 9999}}]}]
+        assert vc.context_breakdown(msgs)["user"] == 3
+
+    def test_tolerates_odd_input(self):
+        c = vc.context_breakdown([None, "x", {"role": "assistant", "content": None}], None)
+        assert c["assistant"] == 0 and c["tools"] == 0
+
+    def test_summary_context_lines(self):
+        def ev(sysn, tooln, res, ptok, sub=None):
+            e = {"ev": "llm", "run": "r", "prompt_tokens": ptok, "completion_tokens": 1,
+                 "ctx": {"system": sysn, "tools": tooln, "user": 0, "assistant": 0,
+                         "tool_results": res, "n_tools": 14, "max_tool_result": res}}
+            if sub:
+                e["sub"] = sub
+            return e
+        evs = [ev(2000, 6000, 0, 2000), ev(2000, 6000, 2000, 2500),
+               ev(99999, 0, 0, 0, sub="s1")]           # sub-agent calls excluded
+        out = vc.Tracer.summarize(evs)
+        assert "Context per call (main agent, chars): avg 9.0k" in out
+        assert "system 22% · tool schemas 67% · user 0% · assistant 0% · tool results 11%" in out
+        assert "first call 8.0k → last call 10.0k; 14 tool schemas; largest tool result 2.0k" in out
+        assert "≈ 4.0 chars per prompt token" in out
+
+    def test_no_context_lines_for_old_traces(self):
+        out = vc.Tracer.summarize([{"ev": "llm", "run": "r", "prompt_tokens": 5}])
+        assert "Context per call" not in out
