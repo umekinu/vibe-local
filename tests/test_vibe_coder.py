@@ -10740,3 +10740,129 @@ class TestGoalRoundSteps:
         assert cfg.goal_round_steps == 12
         cfg._load_cli_args(["--goal-round-steps", "20"])
         assert cfg.goal_round_steps == 20
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Trace: error excerpt from the tail; sub-agent tracing and shared step budget
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestTraceErrorTail:
+
+    def test_short_output_kept_whole(self):
+        assert vc.Tracer.error_excerpt("Error: boom") == "Error: boom"
+
+    def test_long_output_keeps_the_end(self):
+        noise = "Attaching package: 'dplyr' masked from stats: filter, lag " * 20
+        out = noise + "Error in mutate(): object 'height' not found\n(exit code: 1)"
+        ex = vc.Tracer.error_excerpt(out)
+        assert ex.startswith("…") and len(ex) == vc.Tracer.ERR_MAX + 1
+        assert "object 'height' not found" in ex and "(exit code: 1)" in ex
+
+    def test_agent_trace_tool_uses_tail(self, tmp_path):
+        a = vc.Agent.__new__(vc.Agent)
+        a.tracer = vc.Tracer(str(tmp_path))
+        a._trace_tool("Bash", {"command": "Rscript x.R"}, 0.1, False,
+                      "x" * 500 + " REAL ERROR HERE\n(exit code: 1)")
+        ev = vc.Tracer.load(a.tracer.path)[0]
+        assert "REAL ERROR HERE" in ev["err"]
+
+
+class TestSubAgentTracing:
+
+    def _cfg(self, tmp_path):
+        cfg = vc.Config()
+        cfg.model = "m"
+        cfg.cwd = str(tmp_path)
+        return cfg
+
+    def _client(self, responses):
+        client = mock.MagicMock(spec=vc.OllamaClient)
+        client.chat_sync = mock.MagicMock(side_effect=responses)
+        return client
+
+    def test_chat_sync_returns_usage(self):
+        c = vc.OllamaClient.__new__(vc.OllamaClient)
+        with mock.patch.object(vc.OllamaClient, "chat", return_value={
+                "choices": [{"message": {"content": "hi"}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 2}}):
+            r = c.chat_sync("m", [])
+        assert r["usage"] == {"prompt_tokens": 11, "completion_tokens": 2}
+
+    def test_sub_agent_emits_events(self, tmp_path):
+        (tmp_path / "a.txt").write_text("hello")
+        client = self._client([
+            {"content": "", "tool_calls": [{"id": "c1", "name": "Read",
+                                             "arguments": {"file_path": str(tmp_path / "a.txt")}}],
+             "usage": {"prompt_tokens": 100, "completion_tokens": 5}},
+            {"content": "done", "tool_calls": [], "usage": {"prompt_tokens": 120, "completion_tokens": 3}},
+        ])
+        tool = vc.SubAgentTool(self._cfg(tmp_path), client, vc.ToolRegistry().register_defaults())
+        tool.tracer = vc.Tracer(str(tmp_path))
+        assert tool.execute({"prompt": "look"}) == "done"
+        ev = vc.Tracer.load(tool.tracer.path)
+        kinds = [e["ev"] for e in ev]
+        assert kinds == ["sub_start", "llm", "tool", "llm", "sub_end"]
+        sub_ids = {e["sub"] for e in ev}
+        assert len(sub_ids) == 1
+        assert ev[1]["prompt_tokens"] == 100 and ev[2]["name"] == "Read" and ev[2]["ok"] is True
+        assert ev[-1]["status"] == "done"
+
+    def test_step_gate_stops_sub_agent(self, tmp_path):
+        client = self._client([
+            {"content": "thinking", "tool_calls": [{"id": "c", "name": "Glob", "arguments": {"pattern": "*"}}]},
+        ] * 5)
+        tool = vc.SubAgentTool(self._cfg(tmp_path), client, vc.ToolRegistry().register_defaults())
+        tool.tracer = vc.Tracer(str(tmp_path))
+        budget = iter([True, True, False])
+        tool.step_gate = lambda: next(budget)
+        out = tool.execute({"prompt": "x", "max_turns": 10})
+        assert "step limit for this round was reached" in out
+        assert client.chat_sync.call_count == 2
+        end = [e for e in vc.Tracer.load(tool.tracer.path) if e["ev"] == "sub_end"][0]
+        assert end["status"] == "step_limit"
+
+    def test_agent_consume_sub_step_respects_cap(self):
+        a = vc.Agent.__new__(vc.Agent)
+        a._step_lock = threading.Lock()
+        a._steps_used, a._step_cap = 0, None
+        assert all(a._consume_sub_step() for _ in range(30))  # unbudgeted outside goal rounds
+        a._steps_used, a._step_cap = 10, 12
+        assert a._consume_sub_step() and a._consume_sub_step()
+        assert a._consume_sub_step() is False
+        assert a._steps_used == 12
+
+    def test_consume_sub_step_safe_without_init(self):
+        assert vc.Agent.__new__(vc.Agent)._consume_sub_step() is True
+
+    def test_coordinator_passes_tracer_and_gate(self, tmp_path):
+        coord = vc.MultiAgentCoordinator(self._cfg(tmp_path), mock.MagicMock(),
+                                         vc.ToolRegistry().register_defaults(), None)
+        coord.tracer = "T"
+        coord.step_gate = "G"
+        seen = []
+
+        def fake_exec(self, task):
+            seen.append((self.tracer, self.step_gate))
+            return "ok"
+        with mock.patch.object(vc.SubAgentTool, "execute", fake_exec):
+            coord.run_parallel([{"prompt": "a"}, {"prompt": "b"}])
+        assert seen == [("T", "G"), ("T", "G")]
+
+    def test_summary_shows_sub_agent_breakdown(self):
+        ev = [
+            {"ts": "2026-12-01T10:00:00.000", "ev": "run_start", "run": "r"},
+            {"ev": "llm", "run": "r", "dur_ms": 1000, "prompt_tokens": 10, "completion_tokens": 1},
+            {"ev": "sub_start", "run": "r", "sub": "s1"},
+            {"ev": "llm", "run": "r", "sub": "s1", "dur_ms": 5000, "prompt_tokens": 50, "completion_tokens": 5},
+            {"ev": "tool", "run": "r", "sub": "s1", "name": "Read", "arg": "a", "dur_ms": 100, "ok": True},
+            {"ev": "sub_end", "run": "r", "sub": "s1", "status": "step_limit", "dur_ms": 5200},
+            {"ev": "tool", "run": "r", "name": "SubAgent", "arg": "look", "dur_ms": 5200, "ok": True},
+        ]
+        out = vc.Tracer.summarize(ev)
+        assert "LLM calls: 2  (6.0s, tokens 60→6, incl. 1 in sub-agents)" in out
+        assert "Tool calls: 2  (0.1s, errors 0, incl. 1 in sub-agents)" in out
+        assert "Sub-agents: 1  (5.2s, 1 stopped by step limit)" in out
+
+    def test_summary_run_line_shows_sub_agent_turns(self):
+        ev = [{"ev": "run_end", "run": "r", "status": "round_step_limit", "steps": 1, "budget_used": 12}]
+        assert "round_step_limit after 1 step(s) (+11 sub-agent turn(s))" in vc.Tracer.summarize(ev)

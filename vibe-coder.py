@@ -1874,7 +1874,7 @@ class OllamaClient:
                     args = {"raw": raw_args}
             tool_calls.append({"id": tc_id, "name": name, "arguments": args})
 
-        return {"content": content, "tool_calls": tool_calls}
+        return {"content": content, "tool_calls": tool_calls, "usage": resp.get("usage", {}) or {}}
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -4073,6 +4073,10 @@ class SubAgentTool(Tool):
         self._client = client
         self._registry = registry
         self._permissions = permissions
+        # Set by the parent Agent: trace sink and a step gate shared with the
+        # parent's per-round step budget (callable → False when exhausted)
+        self.tracer = None
+        self.step_gate = None
 
     @property
     def parameters(self):
@@ -4148,17 +4152,40 @@ class SubAgentTool(Tool):
 
         result_text = ""
         last_text = ""
+        sub_id = "s" + uuid.uuid4().hex[:7]
+        tracer = self.tracer
+        _model = self._config.sidecar_model or self._config.model
+        if tracer is not None:
+            tracer.emit("sub_start", sub=sub_id, model=_model, max_turns=max_turns,
+                        allow_writes=bool(allow_writes), label=agent_label or None)
+        _sub_status = "done"
 
         for turn in range(max_turns):
+            # Shared step budget with the parent (goal-loop rounds)
+            if self.step_gate is not None and not self.step_gate():
+                result_text = (f"Sub-agent stopped after {turn} turn(s): the step limit for this "
+                               f"round was reached. Partial notes: {last_text[:1500]}")
+                _sub_status = "step_limit"
+                break
+            _t0 = time.time()
             try:
                 resp = self._client.chat_sync(
-                    model=self._config.sidecar_model or self._config.model,
+                    model=_model,
                     messages=messages,
                     tools=schemas if schemas else None,
                 )
             except Exception as e:
                 result_text = f"Sub-agent error on turn {turn + 1}: {e}"
+                _sub_status = "error"
                 break
+            if tracer is not None:
+                _u = resp.get("usage", {}) or {}
+                tracer.emit("llm", sub=sub_id, step=turn + 1,
+                            dur_ms=int((time.time() - _t0) * 1000),
+                            prompt_tokens=_u.get("prompt_tokens", 0),
+                            completion_tokens=_u.get("completion_tokens", 0),
+                            tool_calls=len(resp.get("tool_calls") or []),
+                            text_chars=len(resp.get("content") or ""))
 
             text = resp.get("content", "")
             tool_calls = resp.get("tool_calls", [])
@@ -4247,10 +4274,21 @@ class SubAgentTool(Tool):
                         })
                         continue
 
+                _tt0 = time.time()
                 try:
                     output = tool.execute(tc_args)
                 except Exception as e:
                     output = f"Error: {e}"
+                if tracer is not None:
+                    _out = output if isinstance(output, str) else str(output)
+                    _failed = _out.startswith("Error") or (
+                        tc_name == "Bash" and re.search(r"\(exit code: -?\d+\)\s*$", _out) is not None)
+                    _f = {"sub": sub_id, "name": tc_name, "arg": Tracer.summarize_args(tc_args),
+                          "dur_ms": int((time.time() - _tt0) * 1000), "ok": not _failed,
+                          "out_chars": len(_out)}
+                    if _failed:
+                        _f["err"] = Tracer.error_excerpt(_out)
+                    tracer.emit("tool", **_f)
 
                 # Truncate large outputs to prevent context blowup
                 output_str = str(output) if output is not None else ""
@@ -4278,8 +4316,12 @@ class SubAgentTool(Tool):
                 f"Sub-agent reached max turns ({max_turns}). "
                 f"Last response: {last_text[:2000]}"
             )
+            _sub_status = "max_turns"
 
         _sub_elapsed = time.time() - _sub_start
+        if tracer is not None:
+            tracer.emit("sub_end", sub=sub_id, status=_sub_status,
+                        dur_ms=int(_sub_elapsed * 1000))
         with _print_lock:
             print(f"  {_ansi(chr(27)+'[38;5;141m')}🤖{label_str} Sub-agent finished ({_sub_elapsed:.1f}s){C.RESET}",
                   flush=True)
@@ -4662,6 +4704,16 @@ class Tracer:
     MAX_BYTES = 5 * 1024 * 1024   # rotate to trace.jsonl.1 beyond this
     ARG_MAX = 120                 # chars of argument summary kept per tool call
     REPEAT_MIN = 3                # same tool+arg this many times → listed as "Repeated"
+    ERR_MAX = 200                 # chars of error excerpt kept (taken from the END of the output)
+
+    @classmethod
+    def error_excerpt(cls, output):
+        """Last ERR_MAX chars of a failing tool's output. Errors (R, Python
+        tracebacks, test runners) are printed last; the start is often startup noise."""
+        text = re.sub(r"\s+", " ", output or "").strip()
+        if len(text) <= cls.ERR_MAX:
+            return text
+        return "…" + text[-cls.ERR_MAX:]
     ARG_KEYS = ("file_path", "notebook_path", "path", "command", "pattern",
                 "url", "query", "prompt")
 
@@ -4779,10 +4831,23 @@ class Tracer:
         p_tok = sum(int(e.get("prompt_tokens") or 0) for e in llm)
         c_tok = sum(int(e.get("completion_tokens") or 0) for e in llm)
         llm_ms = sum(int(e.get("dur_ms") or 0) for e in llm)
-        tool_ms = sum(int(e.get("dur_ms") or 0) for e in tools)
-        lines.append(f"  LLM calls: {len(llm)}  ({llm_ms / 1000:.1f}s, tokens {p_tok}→{c_tok})")
+        # Tool time excludes the SubAgent/ParallelAgents wrapper calls themselves:
+        # their time is the sub-agents' LLM + tool time, already counted below.
+        _wrappers = ("SubAgent", "ParallelAgents")
+        tool_ms = sum(int(e.get("dur_ms") or 0) for e in tools if e.get("name") not in _wrappers)
+        sub_llm = [e for e in llm if e.get("sub")]
+        sub_tools = [e for e in tools if e.get("sub")]
+        sub_txt = (f", incl. {len(sub_llm)} in sub-agents" if sub_llm else "")
+        lines.append(f"  LLM calls: {len(llm)}  ({llm_ms / 1000:.1f}s, tokens {p_tok}→{c_tok}{sub_txt})")
         errs = [t for t in tools if not t.get("ok", True)]
-        lines.append(f"  Tool calls: {len(tools)}  ({tool_ms / 1000:.1f}s, errors {len(errs)})")
+        sub_t = (f", incl. {len(sub_tools)} in sub-agents" if sub_tools else "")
+        lines.append(f"  Tool calls: {len(tools)}  ({tool_ms / 1000:.1f}s, errors {len(errs)}{sub_t})")
+        subs = [e for e in unit_events if e.get("ev") == "sub_end"]
+        if subs:
+            stopped = sum(1 for e in subs if e.get("status") == "step_limit")
+            st = f", {stopped} stopped by step limit" if stopped else ""
+            lines.append(f"  Sub-agents: {len(subs)}  "
+                         f"({sum(int(e.get('dur_ms') or 0) for e in subs) / 1000:.1f}s{st})")
         sv = [t for t in tools if t.get("self_verify")]
         if sv:
             sv_fail = sum(1 for t in sv if not t.get("ok", True))
@@ -4824,7 +4889,10 @@ class Tracer:
             lines.append(f"  round {rd.get('round')}: {mark}  (verify {int(rd.get('verify_ms') or 0) / 1000:.1f}s)")
         for r in runs:
             if r.get("status") not in ("done",):
-                lines.append(f"  run {r.get('run')}: {r.get('status')} after {r.get('steps')} step(s)")
+                _bu = r.get("budget_used")
+                _bu_txt = (f" (+{_bu - r.get('steps', 0)} sub-agent turn(s))"
+                           if isinstance(_bu, int) and _bu > (r.get("steps") or 0) else "")
+                lines.append(f"  run {r.get('run')}: {r.get('status')} after {r.get('steps')} step(s){_bu_txt}")
         try:
             t0 = datetime.fromisoformat(first["ts"])
             t1 = datetime.fromisoformat(last["ts"])
@@ -5256,6 +5324,8 @@ class MultiAgentCoordinator:
                 labeled_task = dict(task)
                 labeled_task["_agent_label"] = f"Agent {idx + 1}/{total}"
                 sub = SubAgentTool(self._config, self._client, self._registry, self._permissions)
+                sub.tracer = getattr(self, "tracer", None)
+                sub.step_gate = getattr(self, "step_gate", None)
                 result = sub.execute(labeled_task)
                 results[idx] = {
                     "prompt": task.get("prompt", "")[:100],
@@ -7208,6 +7278,19 @@ class Agent:
         self.goal_watch = None  # set by GoalLoop per round: {"cmd", "fails", "runs", "limit"}
         self.last_run_status = None
         self.tracer = Tracer(config.cwd, enabled=getattr(config, "trace", True), session=session)
+        # Per-run step accounting shared with sub-agents (goal-loop round budget)
+        self._step_lock = threading.Lock()
+        self._steps_used = 0
+        self._step_cap = None
+        _sub = registry.get("SubAgent") if registry is not None else None
+        if _sub is not None:
+            _sub.tracer = self.tracer
+            _sub.step_gate = self._consume_sub_step
+        _par = registry.get("ParallelAgents") if registry is not None else None
+        _coord = getattr(_par, "_coordinator", None)
+        if _coord is not None:
+            _coord.tracer = self.tracer
+            _coord.step_gate = self._consume_sub_step
 
     @staticmethod
     def _detect_parallel_tasks(user_input):
@@ -7304,7 +7387,16 @@ class Agent:
         _step_limit = self.MAX_ITERATIONS
         if max_steps:
             _step_limit = max(1, min(int(max_steps), self.MAX_ITERATIONS))
-        for iteration in range(_step_limit):
+        with self._step_lock:
+            self._steps_used = 0
+            self._step_cap = _step_limit if _step_limit < self.MAX_ITERATIONS else None
+        for iteration in range(self.MAX_ITERATIONS):
+            # Step budget (parent LLM calls + sub-agent turns) for goal rounds
+            if self._step_cap is not None and self._steps_used >= self._step_cap:
+                _end_status = "round_step_limit"
+                _p(f"\n{C.YELLOW}◎ Step limit for this round reached ({_step_limit}) — "
+                   f"handing over to verification.{C.RESET}")
+                break
             if self._interrupted.is_set() or _esc_monitor.pressed:
                 if _esc_monitor.pressed:
                     _p(f"\n{C.YELLOW}Stopped (ESC pressed).{C.RESET}")
@@ -7340,6 +7432,8 @@ class Agent:
                 response = None
                 last_error = None
                 _steps = iteration + 1
+                with self._step_lock:
+                    self._steps_used += 1
                 _llm_t0 = time.time()
                 for retry in range(self.MAX_RETRIES + 1):
                     try:
@@ -7410,7 +7504,7 @@ class Agent:
                 self.session._just_compacted = False
 
                 # Handle empty response from local LLM (retry with backoff, max 3)
-                if not text and not tool_calls and iteration < _step_limit - 1:
+                if not text and not tool_calls and iteration < self.MAX_ITERATIONS - 1:
                     _empty_retries += 1
                     if _empty_retries > 3:
                         _p(f"\n{C.YELLOW}The AI returned empty responses (the model may be overloaded or incompatible).{C.RESET}")
@@ -7753,17 +7847,15 @@ class Agent:
                 self.tracer.emit("error", step=iteration + 1, err=f"{type(e).__name__}: {e}"[:300])
                 break
         else:
-            if _step_limit < self.MAX_ITERATIONS:
-                _end_status = "round_step_limit"
-                _p(f"\n{C.YELLOW}◎ Step limit for this round reached ({_step_limit}) — "
-                   f"handing over to verification.{C.RESET}")
-            else:
-                _end_status = "max_iterations"
-                _p(f"\n{C.YELLOW}The AI took {self.MAX_ITERATIONS} steps without finishing.{C.RESET}")
-                _p(f"{C.DIM}Your work so far is saved. Try breaking the task into smaller steps,{C.RESET}")
-                _p(f"{C.DIM}or type /compact to free up context and continue.{C.RESET}")
+            _end_status = "max_iterations"
+            _p(f"\n{C.YELLOW}The AI took {self.MAX_ITERATIONS} steps without finishing.{C.RESET}")
+            _p(f"{C.DIM}Your work so far is saved. Try breaking the task into smaller steps,{C.RESET}")
+            _p(f"{C.DIM}or type /compact to free up context and continue.{C.RESET}")
 
-        self.tracer.emit("run_end", status=_end_status, steps=_steps,
+        with self._step_lock:
+            _budget_used = self._steps_used
+            self._step_cap = None  # sub-agents called outside a run are unbudgeted
+        self.tracer.emit("run_end", status=_end_status, steps=_steps, budget_used=_budget_used,
                          dur_ms=int((time.time() - _start_time) * 1000))
         self.last_run_status = _end_status
 
@@ -7813,6 +7905,19 @@ class Agent:
             gw["fails"] += 1
         return gw["fails"] >= gw["limit"]
 
+    def _consume_sub_step(self):
+        """Called by sub-agents before each LLM turn. Counts the turn against the
+        current run's step cap (goal rounds); returns False when it is exhausted."""
+        lock = getattr(self, "_step_lock", None)
+        if lock is None:
+            return True
+        with lock:
+            cap = self._step_cap
+            if cap is not None and self._steps_used >= cap:
+                return False
+            self._steps_used += 1
+            return True
+
     def _trace_tool(self, name, params, dur, is_err, output):
         """Record one tool call (metadata only) in the trace log."""
         fields = {"name": name, "arg": Tracer.summarize_args(params),
@@ -7830,7 +7935,7 @@ class Agent:
         if self._is_goal_tamper(name, params):
             fields["tamper"] = True
         if not fields["ok"] and isinstance(output, str):
-            fields["err"] = re.sub(r"\s+", " ", output)[:160]
+            fields["err"] = Tracer.error_excerpt(output)
         self.tracer.emit("tool", **fields)
 
     def get_typeahead(self):
