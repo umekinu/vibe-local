@@ -728,6 +728,7 @@ class Config:
         self.goal_round_steps = 12  # max LLM steps per goal round before handing to verification
         self.goal_allow_pass = False  # continue even if the verify command already passes
         self.goal_guard = []        # extra files to protect during a goal loop (--goal-guard)
+        self.goal_tools = None      # tool names offered during a goal loop (None = GoalLoop.DEFAULT_TOOLS)
         # Trace log (.vibe/trace.jsonl) — metadata only; disable with --no-trace / VIBE_TRACE=0
         self.trace_summary = None   # --trace-summary N: print last N runs and exit
         self.trace = os.environ.get("VIBE_TRACE", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -886,6 +887,9 @@ class Config:
                             help="Max agent steps per goal round before verifying (default: 12)")
         parser.add_argument("--goal-allow-pass", action="store_true",
                             help="Run the goal loop even if CMD already passes before any change")
+        parser.add_argument("--goal-tools", default=None, metavar="LIST",
+                            help="Comma-separated tools offered during the goal loop "
+                                 "(default: Read,Write,Edit,Bash,Glob,Grep)")
         parser.add_argument("--goal-guard", action="append", default=None, metavar="FILE",
                             help="Protect FILE from changes during the goal loop (repeatable). "
                                  "Files in CMD named like test/check/spec/verify are protected automatically")
@@ -935,6 +939,8 @@ class Config:
             self.goal_allow_pass = True
         if args.goal_guard:
             self.goal_guard = list(args.goal_guard)
+        if args.goal_tools:
+            self.goal_tools = [t.strip() for t in args.goal_tools.split(",") if t.strip()]
         if args.rag:
             self.rag = True
         if args.rag_mode:
@@ -5043,6 +5049,10 @@ class GoalLoop:
     PRECHECK_TAIL = 1500       # chars of the pre-check failure output put into the first prompt
 
     GUARD_NAME_RE = re.compile(r"(test|check|spec|verify)", re.IGNORECASE)
+    # Tools offered to the model during a goal loop. Tool schemas were ~1/3 of every
+    # call's prompt in real traces; web, notebook, task and sub-agent tools are not
+    # needed to edit code and run a check (sub-agents also cost 90-127s per call).
+    DEFAULT_TOOLS = ("Read", "Write", "Edit", "Bash", "Glob", "Grep")
     SCAN_SKIP_DIRS = frozenset({".git", ".vibe", ".vibe-local", "node_modules", "__pycache__",
                                 ".venv", "venv", ".mypy_cache", ".pytest_cache", ".Rproj.user"})
     SCAN_MAX_FILES = 20000
@@ -5052,7 +5062,7 @@ class GoalLoop:
     GUARD_MAX_BYTES = 1024 * 1024
 
     def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None,
-                 allow_pass=False, guard=None):
+                 allow_pass=False, guard=None, tools=None):
         verify_cmd = (verify_cmd or "").strip()
         if not verify_cmd:
             raise ValueError("verify command must not be empty")
@@ -5071,6 +5081,7 @@ class GoalLoop:
         self.round_steps = max(1, rs)
         self.allow_pass = bool(allow_pass)
         self.guard_extra = list(guard or [])
+        self.tools = tuple(tools) if tools else self.DEFAULT_TOOLS
         self.guarded = {}          # realpath -> original bytes (snapshot at loop start)
         self.progress_path = os.path.join(cwd, ".vibe", "progress.md")
 
@@ -5177,10 +5188,12 @@ class GoalLoop:
             return
         n = self.REPORT_MAX_NAMES
         if new:
-            scratch = [p for p in new if self.SCRATCH_NAME_RE.search(os.path.basename(p))]
+            scratch = [p for p in new if self.SCRATCH_NAME_RE.search(os.path.basename(p))
+                       or self.GUARD_NAME_RE.search(os.path.basename(p))]
             printer(f"{y}◎ New files created during this goal ({len(new)}):{rst}")
             for p in new[:n]:
-                tag = "  ← looks like a scratch file; review and delete if unneeded" if p in scratch else ""
+                tag = ("  ← looks like a scratch/self-check file; review and delete if unneeded"
+                       if p in scratch else "")
                 printer(f"    {p}{tag}")
             if len(new) > n:
                 printer(f"    … and {len(new) - n} more")
@@ -5354,12 +5367,13 @@ class GoalLoop:
         status: 'passed' | 'max_rounds' | 'no_progress' | 'interrupted' | 'already_passing'"""
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
         printer(f"\n{y}◎ Goal:{rst} `{self.verify_cmd}` exits 0  "
-                f"{d}(max {self.max_rounds} rounds × {self.round_steps} steps){rst}")
+                f"{d}(max {self.max_rounds} rounds × {self.round_steps} steps; "
+                f"tools: {', '.join(self.tools)}){rst}")
         tracer = getattr(agent, "tracer", None)
         if tracer is not None:
             tracer.group = "g" + uuid.uuid4().hex[:7]
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
-                        round_steps=self.round_steps)
+                        round_steps=self.round_steps, tools=list(self.tools))
         files_before = self.scan_files()
         try:
             guarded = self.snapshot_guarded()
@@ -5418,7 +5432,8 @@ class GoalLoop:
         for round_no in range(1, self.max_rounds + 1):
             watch = {"cmd": self.verify_cmd, "fails": 0, "runs": 0,
                      "limit": self.SELF_VERIFY_LIMIT, "tamper": 0, "last_self_ok": None,
-                     "guarded": set(self.guarded), "guard_blocks": 0}
+                     "guarded": set(self.guarded), "guard_blocks": 0,
+                     "tools": set(self.tools)}
             agent.goal_watch = watch
             agent.run(prompt, auto_parallel=False, max_steps=self.round_steps)
             _st = getattr(agent, "last_run_status", None)
@@ -7727,6 +7742,10 @@ class Agent:
 
                 # 1. Call Ollama (with retry for malformed responses)
                 tools = self.registry.get_schemas()
+                # Goal loop: offer only the tools needed to edit code and run checks
+                _goal_tools = (getattr(self, "goal_watch", None) or {}).get("tools")
+                if _goal_tools:
+                    tools = [t for t in tools if t.get("function", {}).get("name") in _goal_tools]
                 # In plan mode, only allow read-only tools
                 if self._plan_mode:
                     tools = [t for t in tools
@@ -7923,6 +7942,15 @@ class Agent:
                             results.append(ToolResult(tc_id, "Error: could not validate file path in plan mode.", True))
                             self.tui.show_tool_result(tool_name, "Blocked: path validation error", True)
                             continue
+                    # Goal loop: refuse tools that were not offered (e.g. parsed from XML text)
+                    _gt = (getattr(self, "goal_watch", None) or {}).get("tools")
+                    if _gt and tool_name not in _gt:
+                        msg = (f"Error: {tool_name} is not available during the goal loop. "
+                               f"Available tools: {', '.join(sorted(_gt))}.")
+                        results.append(ToolResult(tc_id, msg, True))
+                        self._trace_tool(tool_name, tool_params, 0, True, msg)
+                        self.tui.show_tool_result(tool_name, "Not available in goal loop", True)
+                        continue
                     # Goal loop: acceptance-criteria files are read-only
                     if self._is_guarded_write(tool_name, tool_params):
                         gw = self.goal_watch
@@ -8676,7 +8704,8 @@ def main():
             try:
                 goal = GoalLoop(config.goal, config.cwd, config.goal_max_rounds,
                                 config.goal_timeout, config.goal_round_steps,
-                                allow_pass=config.goal_allow_pass, guard=config.goal_guard)
+                                allow_pass=config.goal_allow_pass, guard=config.goal_guard,
+                                tools=config.goal_tools)
             except ValueError as e:
                 print(f"{C.RED}--goal: {e}{C.RESET}", file=sys.stderr)
                 sys.exit(2)
@@ -9149,7 +9178,8 @@ def main():
                         agent.goal_loop = GoalLoop(arg, config.cwd, config.goal_max_rounds,
                                                    config.goal_timeout, config.goal_round_steps,
                                                    allow_pass=config.goal_allow_pass,
-                                                   guard=config.goal_guard)
+                                                   guard=config.goal_guard,
+                                                   tools=config.goal_tools)
                         print(f"  Goal set: {C.GREEN}`{arg}`{C.RESET} must exit 0. "
                               f"{C.DIM}Each request now loops until it passes (max "
                               f"{agent.goal_loop.max_rounds} rounds). /goal off to stop.{C.RESET}")
