@@ -726,6 +726,7 @@ class Config:
         self.goal_max_rounds = 5
         self.goal_timeout = 300     # seconds per verification run
         self.goal_round_steps = 12  # max LLM steps per goal round before handing to verification
+        self.goal_allow_pass = False  # continue even if the verify command already passes
         # Trace log (.vibe/trace.jsonl) — metadata only; disable with --no-trace / VIBE_TRACE=0
         self.trace_summary = None   # --trace-summary N: print last N runs and exit
         self.trace = os.environ.get("VIBE_TRACE", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -882,6 +883,8 @@ class Config:
                             help="Timeout in seconds for each verify run (default: 300)")
         parser.add_argument("--goal-round-steps", type=int, default=None,
                             help="Max agent steps per goal round before verifying (default: 12)")
+        parser.add_argument("--goal-allow-pass", action="store_true",
+                            help="Run the goal loop even if CMD already passes before any change")
         parser.add_argument("--no-trace", action="store_true",
                             help="Do not write .vibe/trace.jsonl")
         parser.add_argument("--trace-summary", type=int, nargs="?", const=1, default=None, metavar="N",
@@ -924,6 +927,8 @@ class Config:
             self.goal_timeout = args.goal_timeout
         if args.goal_round_steps is not None:
             self.goal_round_steps = args.goal_round_steps
+        if args.goal_allow_pass:
+            self.goal_allow_pass = True
         if args.rag:
             self.rag = True
         if args.rag_mode:
@@ -4819,6 +4824,7 @@ class Tracer:
         goal_start = next((e for e in unit_events if e.get("ev") == "goal_start"), None)
         goal_end = next((e for e in unit_events if e.get("ev") == "goal_end"), None)
 
+        pre = next((e for e in unit_events if e.get("ev") == "goal_precheck"), None)
         head = f"{first.get('ts', '?')[:19]}"
         if goal_start:
             head += f"  goal `{goal_start.get('cmd', '')}`"
@@ -4884,6 +4890,8 @@ class Tracer:
             lines.append("  Errors:")
             for t in errs[-5:]:
                 lines.append(f"    {t.get('name')}  {t.get('arg', '')}  {t.get('err', '')}")
+        if pre is not None:
+            lines.append(f"  pre-check: {'PASS (already passing before any change)' if pre.get('passed') else 'FAIL exit ' + str(pre.get('exit'))}")
         for rd in rounds:
             mark = "PASS" if rd.get("passed") else f"FAIL exit {rd.get('exit')} sig {rd.get('sig')}"
             lines.append(f"  round {rd.get('round')}: {mark}  (verify {int(rd.get('verify_ms') or 0) / 1000:.1f}s)")
@@ -4927,7 +4935,10 @@ class GoalLoop:
 
     DEFAULT_ROUND_STEPS = 12
 
-    def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None):
+    PRECHECK_TAIL = 1500       # chars of the pre-check failure output put into the first prompt
+
+    def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None,
+                 allow_pass=False):
         verify_cmd = (verify_cmd or "").strip()
         if not verify_cmd:
             raise ValueError("verify command must not be empty")
@@ -4944,6 +4955,7 @@ class GoalLoop:
         except (TypeError, ValueError):
             rs = self.DEFAULT_ROUND_STEPS
         self.round_steps = max(1, rs)
+        self.allow_pass = bool(allow_pass)
         self.progress_path = os.path.join(cwd, ".vibe", "progress.md")
 
     # ── Verification ──────────────────────────────────────────────────────────
@@ -5042,11 +5054,17 @@ class GoalLoop:
             pass
 
     # ── Prompts ───────────────────────────────────────────────────────────────
-    def build_initial_prompt(self, task):
+    def build_initial_prompt(self, task, precheck=None):
         parts = [task.rstrip(), "",
                  f"[GOAL] This task is complete ONLY when `{self.verify_cmd}` exits with status 0.",
                  "Run that command yourself to check your work before you finish. "
                  "Do not weaken, skip, or delete the checks to make it pass."]
+        if precheck is not None:
+            code, output = precheck
+            parts += ["", f"[CURRENT STATUS] Before you start, `{self.verify_cmd}` exits with "
+                          f"status {code}. Output (tail):",
+                      "```", self._tail(output, self.PRECHECK_TAIL).rstrip() or "(no output)", "```",
+                      "Start from this failure — you do not need to re-run the check to discover it."]
         history = self.load_history()
         if history:
             parts += ["", "[PREVIOUS ATTEMPTS on this goal, from .vibe/progress.md — "
@@ -5088,17 +5106,36 @@ class GoalLoop:
     # ── Main loop ─────────────────────────────────────────────────────────────
     def run(self, agent, task, printer=print):
         """Run the goal loop. Returns dict(status=..., rounds=int).
-        status: 'passed' | 'max_rounds' | 'no_progress' | 'interrupted'"""
+        status: 'passed' | 'max_rounds' | 'no_progress' | 'interrupted' | 'already_passing'"""
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
         printer(f"\n{y}◎ Goal:{rst} `{self.verify_cmd}` exits 0  "
                 f"{d}(max {self.max_rounds} rounds × {self.round_steps} steps){rst}")
-        prompt = self.build_initial_prompt(task)
         tracer = getattr(agent, "tracer", None)
         if tracer is not None:
             tracer.group = "g" + uuid.uuid4().hex[:7]
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
                         round_steps=self.round_steps)
         try:
+            # Pre-check: a goal that already passes cannot tell whether the
+            # requested change was made (the agent could do nothing and "pass").
+            printer(f"{d}◎ Pre-check (before any change): {self.verify_cmd}{rst}")
+            _p0 = time.time()
+            pre_ok, pre_code, pre_out = self.verify(0)
+            if tracer is not None:
+                tracer.emit("goal_precheck", passed=pre_ok, exit=pre_code,
+                            verify_ms=int((time.time() - _p0) * 1000))
+            if pre_ok and not self.allow_pass:
+                printer(f"{y}◎ The goal command already passes before any change.{rst}")
+                printer(f"{d}  It cannot tell whether your request gets done — make the check cover the new "
+                        f"work\n  (e.g. a new output file or a new column it must find). "
+                        f"Use --goal-allow-pass to run anyway.{rst}")
+                if tracer is not None:
+                    tracer.emit("goal_end", status="already_passing", rounds=0)
+                return {"status": "already_passing", "rounds": 0}
+            if pre_ok:
+                printer(f"{y}◎ Note: the goal already passes (--goal-allow-pass); "
+                        f"verification will not detect whether the change was made.{rst}")
+            prompt = self.build_initial_prompt(task, None if pre_ok else (pre_code, pre_out))
             return self._run_rounds(agent, task, prompt, printer, tracer)
         finally:
             if tracer is not None:
@@ -8327,12 +8364,15 @@ def main():
         if config.goal:
             try:
                 goal = GoalLoop(config.goal, config.cwd, config.goal_max_rounds,
-                                config.goal_timeout, config.goal_round_steps)
+                                config.goal_timeout, config.goal_round_steps,
+                                allow_pass=config.goal_allow_pass)
             except ValueError as e:
                 print(f"{C.RED}--goal: {e}{C.RESET}", file=sys.stderr)
                 sys.exit(2)
             result = goal.run(agent, config.prompt, printer=tui._scroll_print)
             session.save()
+            if result["status"] == "already_passing":
+                sys.exit(2)
             if result["status"] != "passed":
                 sys.exit(1)
             return
@@ -8796,7 +8836,8 @@ def main():
                         print(f"  Goal: {C.DIM}off{C.RESET}")
                     else:
                         agent.goal_loop = GoalLoop(arg, config.cwd, config.goal_max_rounds,
-                                                   config.goal_timeout, config.goal_round_steps)
+                                                   config.goal_timeout, config.goal_round_steps,
+                                                   allow_pass=config.goal_allow_pass)
                         print(f"  Goal set: {C.GREEN}`{arg}`{C.RESET} must exit 0. "
                               f"{C.DIM}Each request now loops until it passes (max "
                               f"{agent.goal_loop.max_rounds} rounds). /goal off to stop.{C.RESET}")
