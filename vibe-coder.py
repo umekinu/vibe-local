@@ -4901,6 +4901,16 @@ class Tracer:
             lines.append("  Errors:")
             for t in errs[-5:]:
                 lines.append(f"    {t.get('name')}  {t.get('arg', '')}  {t.get('err', '')}")
+        gf = next((e for e in unit_events if e.get("ev") == "goal_files"), None)
+        if gf is not None and (gf.get("n_new") or gf.get("n_modified")):
+            lines.append(f"  Files: {gf.get('n_new', 0)} new, {gf.get('n_modified', 0)} existing modified")
+            for label, key in (("new", "new"), ("modified", "modified")):
+                names = gf.get(key) or []
+                if names:
+                    more = (gf.get("n_" + key, 0) or 0) - len(names)
+                    tail = f" … +{more}" if more > 0 else ""
+                    lines.append(f"    {label}: " + ", ".join(names[:10]) +
+                                 (f" … +{len(names) - 10 + max(more, 0)}" if len(names) > 10 else tail))
         if pre is not None:
             lines.append(f"  pre-check: {'PASS (already passing before any change)' if pre.get('passed') else 'FAIL exit ' + str(pre.get('exit'))}")
         for rd in rounds:
@@ -4949,6 +4959,12 @@ class GoalLoop:
     PRECHECK_TAIL = 1500       # chars of the pre-check failure output put into the first prompt
 
     GUARD_NAME_RE = re.compile(r"(test|check|spec|verify)", re.IGNORECASE)
+    SCAN_SKIP_DIRS = frozenset({".git", ".vibe", ".vibe-local", "node_modules", "__pycache__",
+                                ".venv", "venv", ".mypy_cache", ".pytest_cache", ".Rproj.user"})
+    SCAN_MAX_FILES = 20000
+    SCRATCH_NAME_RE = re.compile(r"^(test_script|debug|tmp|temp|scratch|try|check_tmp)|"
+                                 r"(\.bak|\.orig|\.tmp|~)$", re.IGNORECASE)
+    REPORT_MAX_NAMES = 30
     GUARD_MAX_BYTES = 1024 * 1024
 
     def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None,
@@ -5039,6 +5055,58 @@ class GoalLoop:
                 except OSError:
                     pass
         return restored
+
+    # ── File-change report (scratch files, modified existing files) ───────────
+    def scan_files(self):
+        """Map relpath -> (size, mtime_ns) for files under cwd, or None if too many."""
+        result = {}
+        root = self.cwd
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in self.SCAN_SKIP_DIRS]
+            for fn in filenames:
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                result[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns)
+                if len(result) > self.SCAN_MAX_FILES:
+                    return None
+        return result
+
+    def file_changes(self, before, after):
+        """Return (new, modified) relpaths, excluding guarded acceptance files."""
+        if before is None or after is None:
+            return None, None
+        guarded = {os.path.relpath(g, self.cwd) for g in self.guarded}
+        new = sorted(p for p in after if p not in before)
+        modified = sorted(p for p in after
+                          if p in before and after[p] != before[p] and p not in guarded)
+        return new, modified
+
+    def report_file_changes(self, new, modified, printer):
+        y, d, rst = C.YELLOW, C.DIM, C.RESET
+        if new is None:
+            printer(f"{d}◎ File-change report skipped (more than {self.SCAN_MAX_FILES} files).{rst}")
+            return
+        if not new and not modified:
+            return
+        n = self.REPORT_MAX_NAMES
+        if new:
+            scratch = [p for p in new if self.SCRATCH_NAME_RE.search(os.path.basename(p))]
+            printer(f"{y}◎ New files created during this goal ({len(new)}):{rst}")
+            for p in new[:n]:
+                tag = "  ← looks like a scratch file; review and delete if unneeded" if p in scratch else ""
+                printer(f"    {p}{tag}")
+            if len(new) > n:
+                printer(f"    … and {len(new) - n} more")
+        if modified:
+            printer(f"{y}◎ Existing files modified during this goal ({len(modified)}) — "
+                    f"check that none of them is source data:{rst}")
+            for p in modified[:n]:
+                printer(f"    {p}")
+            if len(modified) > n:
+                printer(f"    … and {len(modified) - n} more")
 
     # ── Verification ──────────────────────────────────────────────────────────
     def verify(self, round_no=0):
@@ -5140,7 +5208,11 @@ class GoalLoop:
         parts = [task.rstrip(), "",
                  f"[GOAL] This task is complete ONLY when `{self.verify_cmd}` exits with status 0.",
                  "Run that command yourself to check your work before you finish. "
-                 "Do not weaken, skip, or delete the checks to make it pass."]
+                 "Do not weaken, skip, or delete the checks to make it pass.",
+                 "Make a general solution: do not hard-code the values the check expects, and do not "
+                 "special-case the particular inputs, IDs or dates the check uses.",
+                 "Do not delete, filter out, or clamp data just to satisfy the check. If some data "
+                 "must be excluded, record what was excluded and why."]
         if precheck is not None:
             code, output = precheck
             parts += ["", f"[CURRENT STATUS] Before you start, `{self.verify_cmd}` exits with "
@@ -5204,6 +5276,7 @@ class GoalLoop:
             tracer.group = "g" + uuid.uuid4().hex[:7]
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
                         round_steps=self.round_steps)
+        files_before = self.scan_files()
         try:
             guarded = self.snapshot_guarded()
             if guarded:
@@ -5233,11 +5306,21 @@ class GoalLoop:
             prompt = self.build_initial_prompt(task, None if pre_ok else (pre_code, pre_out))
             return self._run_rounds(agent, task, prompt, printer, tracer)
         finally:
-            if tracer is not None:
-                tracer.group = None
             if hasattr(agent, "goal_watch"):
                 agent.goal_watch = None
             self.restore_guarded()  # never leave modified acceptance criteria behind
+            try:
+                new, modified = self.file_changes(files_before, self.scan_files())
+                self.report_file_changes(new, modified, printer)
+                if tracer is not None:
+                    tracer.emit("goal_files",
+                                new=(new or [])[:self.REPORT_MAX_NAMES],
+                                modified=(modified or [])[:self.REPORT_MAX_NAMES],
+                                n_new=len(new or []), n_modified=len(modified or []))
+            except Exception:
+                pass  # reporting must never break the goal loop
+            if tracer is not None:
+                tracer.group = None
 
     def _run_rounds(self, agent, task, prompt, printer, tracer):
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET

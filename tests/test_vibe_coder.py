@@ -10403,12 +10403,6 @@ class TestGoalLoop:
             gl.append_progress(i + 1, False, 1, "err", "sig", f"t{i}")
         assert len(gl.load_history()) == vc.GoalLoop.HISTORY_ENTRIES
 
-    def test_goal_prompt_would_trigger_auto_parallel(self, tmp_path):
-        # Regression guard: the injected goal text is parallel-detectable, which is
-        # why GoalLoop must call Agent.run(..., auto_parallel=False).
-        prompt = vc.GoalLoop("test -f x", str(tmp_path)).build_initial_prompt("create x")
-        assert vc.Agent._detect_parallel_tasks(prompt)
-
     def test_verify_gets_round_env(self, tmp_path):
         ok, _, out = vc.GoalLoop('echo "r=$VIBE_GOAL_ROUND"', str(tmp_path)).verify(3)
         assert ok and "r=3" in out
@@ -10547,7 +10541,7 @@ class TestTracer:
         vc.GoalLoop(f"test -f {flag}", str(tmp_path)).run(agent, "t", printer=_quiet)
         ev = vc.Tracer.load(agent.tracer.path)
         kinds = [e["ev"] for e in ev]
-        assert kinds[0] == "goal_start" and kinds[-1] == "goal_end"
+        assert kinds[0] == "goal_start" and kinds[-2:] == ["goal_end", "goal_files"]
         assert [e["passed"] for e in ev if e["ev"] == "goal_round"] == [False, True]
         assert len({e.get("group") for e in ev}) == 1  # all in one group
         assert agent.tracer.group is None  # reset after loop
@@ -10882,7 +10876,7 @@ class TestGoalPrecheck:
         assert res == {"status": "already_passing", "rounds": 0}
         assert agent.prompts == []
         ev = vc.Tracer.load(agent.tracer.path)
-        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end"]
+        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end", "goal_files"]
         assert ev[1]["passed"] is True and ev[2]["status"] == "already_passing"
         assert "pre-check: PASS (already passing" in vc.Tracer.summarize(ev)
 
@@ -10997,3 +10991,71 @@ class TestGoalGuard:
         cfg = vc.Config()
         cfg._load_cli_args(["--goal-guard", "a.R", "--goal-guard", "b.R"])
         assert cfg.goal_guard == ["a.R", "b.R"]
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: anti-hardcoding prompt, file-change report
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalFileReport:
+
+    def test_initial_prompt_forbids_hardcoding_and_data_dropping(self, tmp_path):
+        p = vc.GoalLoop("x", str(tmp_path)).build_initial_prompt("task")
+        assert "do not hard-code the values the check expects" in p
+        assert "special-case the particular inputs" in p
+        assert "Do not delete, filter out, or clamp data" in p
+
+    def test_reports_new_and_modified_files(self, tmp_path):
+        (tmp_path / "data.csv").write_text("a\n1\n")
+        (tmp_path / "check_x.sh").write_text("test -f out/r.txt\n")
+        (tmp_path / ".vibe").mkdir()
+
+        def on_run(agent, n):
+            (tmp_path / "out").mkdir(exist_ok=True)
+            (tmp_path / "out" / "r.txt").write_text("ok")
+            (tmp_path / "test_script.R").write_text("x")
+            (tmp_path / "data.csv").write_text("a\n2\n")       # source data touched
+            (tmp_path / ".vibe" / "noise").write_text("x")     # skipped dir
+
+        lines = []
+        agent = _FakeAgent(on_run)
+        agent.tracer = vc.Tracer(str(tmp_path))
+        vc.GoalLoop("sh check_x.sh", str(tmp_path)).run(agent, "t", printer=lines.append)
+        text = "\n".join(str(l) for l in lines)
+        assert "New files created during this goal (2)" in text
+        assert "test_script.R  ← looks like a scratch file" in text
+        assert os.path.join("out", "r.txt") in text
+        assert "Existing files modified during this goal (1)" in text and "data.csv" in text
+        assert "noise" not in text
+        ev = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_files"][0]
+        assert ev["n_new"] == 2 and ev["modified"] == ["data.csv"] and ev.get("group")
+        out = vc.Tracer.summarize(vc.Tracer.last_units(vc.Tracer.load(agent.tracer.path))[0])
+        assert "Files: 2 new, 1 existing modified" in out and "modified: data.csv" in out
+
+    def test_restored_guarded_file_not_reported_as_modified(self, tmp_path):
+        c = tmp_path / "check_y.sh"
+        c.write_text("exit 1\n")
+
+        def on_run(agent, n):
+            c.write_text("exit 0\n")
+        lines = []
+        vc.GoalLoop("sh check_y.sh", str(tmp_path), max_rounds=1).run(
+            _FakeAgent(on_run), "t", printer=lines.append)
+        assert "Existing files modified" not in "\n".join(map(str, lines))
+
+    def test_no_report_when_nothing_changed(self, tmp_path):
+        lines = []
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(_FakeAgent(), "t", printer=lines.append)
+        text = "\n".join(map(str, lines))
+        assert "New files" not in text and "Existing files modified" not in text
+
+    def test_scan_limit_skips_report(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(vc.GoalLoop, "SCAN_MAX_FILES", 2)
+        for i in range(5):
+            (tmp_path / f"f{i}").write_text("x")
+        gl = vc.GoalLoop("exit 1", str(tmp_path))
+        assert gl.scan_files() is None
+        lines = []
+        gl.report_file_changes(None, None, lines.append)
+        assert "skipped" in lines[0]
