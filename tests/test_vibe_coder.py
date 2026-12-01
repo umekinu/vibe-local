@@ -11153,3 +11153,64 @@ class TestGoalTools:
         assert cfg.goal_tools is None
         cfg._load_cli_args(["--goal-tools", "Read, Bash ,Edit"])
         assert cfg.goal_tools == ["Read", "Bash", "Edit"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: compact system prompt
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalSystemPrompt:
+
+    def _full(self, tmp_path, claude_md=None):
+        cfg = vc.Config()
+        cfg.cwd = str(tmp_path)
+        cfg.config_dir = str(tmp_path / "noconfig")
+        if claude_md is not None:
+            (tmp_path / "CLAUDE.md").write_text(claude_md)
+        return vc._build_system_prompt(cfg)
+
+    def test_drops_agreed_parts_and_keeps_the_rest(self, tmp_path):
+        full = self._full(tmp_path)
+        g = vc.goal_system_prompt(full, vc.GoalLoop.DEFAULT_TOOLS)
+        for gone in ("3. If you need clarification", "4b. Use tools ONLY", "8. Scripts using input()",
+                     "   a. First: add CLI arguments", "11. In Bash, ALWAYS quote URLs",
+                     "12. NEVER fabricate URLs", "15. If the user says a simple greeting",
+                     'WRONG: "', "RIGHT: ", "- WebFetch:", "- WebSearch:", "- SubAgent:",
+                     "- ParallelAgents:", "→ ParallelAgents", "- AskUserQuestion:"):
+            assert gone not in g, gone
+        for kept in ("1. TOOL FIRST", "6. If a tool fails", "9. NEVER use sudo", "10. Reply in the SAME language",
+                     "13. For large downloads", "14. For multi-step tasks", "- Bash:", "- Read:", "- Write:",
+                     "- Edit:", "- Glob:", "- Grep:", "SECURITY:", "# Environment"):
+            assert kept in g, kept
+        assert len(full) - len(g) > 2000
+
+    def test_project_instructions_kept_verbatim(self, tmp_path):
+        md = 'WRONG: "this line is from CLAUDE.md"\n8. Scripts using input()/stdin are fine here\n- WebFetch: my note'
+        full = self._full(tmp_path, claude_md=md)
+        g = vc.goal_system_prompt(full, vc.GoalLoop.DEFAULT_TOOLS)
+        assert md in g
+        assert g.endswith(full[full.index("\n# Environment\n"):])
+
+    def test_custom_tool_list_keeps_their_lines(self, tmp_path):
+        g = vc.goal_system_prompt(self._full(tmp_path), ["Read", "WebFetch"])
+        assert "- WebFetch:" in g and "- Read:" in g and "- Bash:" not in g
+
+    def test_normal_prompt_unchanged(self, tmp_path):
+        full = self._full(tmp_path)
+        assert "15. If the user says a simple greeting" in full and "- ParallelAgents:" in full
+
+    def test_goal_loop_swaps_and_restores_session_prompt(self, tmp_path):
+        full = self._full(tmp_path)
+        seen = []
+        agent = _FakeAgent(lambda a, n: seen.append(a.session.system_prompt))
+        agent.session = mock.Mock(system_prompt=full)
+        agent.tracer = vc.Tracer(str(tmp_path))
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        assert seen and len(seen[0]) < len(full) and "- SubAgent:" not in seen[0]
+        assert agent.session.system_prompt == full
+        ev = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_system_prompt"][0]
+        assert ev["full_chars"] == len(full) and ev["goal_chars"] == len(seen[0])
+
+    def test_agent_without_session_is_fine(self, tmp_path):
+        res = vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(_FakeAgent(), "t", printer=_quiet)
+        assert res["status"] == "max_rounds"
