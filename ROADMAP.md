@@ -1,6 +1,6 @@
 # vibe-local Improvement Roadmap
 
-> Last updated: 2026-02-23
+> Last updated: 2026-12-01
 
 ## vibe-coder: Claude Code Replacement (v0.3)
 
@@ -44,6 +44,12 @@ NEW: vibe-local.sh → vibe-coder.py (OSS) → Ollama direct
 | 5 | Subagent/Task tools | DONE |
 | 5 | Plan mode | DONE |
 | 6 | Goal loop (`--goal CMD` / `/goal CMD`: verify → feedback → retry, no-progress stop, `.vibe/progress.md` memory) | DONE |
+| 6 | Trace log (`.vibe/trace.jsonl`, `/trace`, `--trace-summary`; repeated calls, Bash exit-code failures) | DONE |
+| 6 | Goal round guards: self-verify cut (3 fails), per-round step limit (`--goal-round-steps`, default 12) | DONE |
+| 6 | Anti-gaming: block `VIBE_GOAL_ROUND` tampering, flag self/harness disagreement, protect `.vibe/` memory files | DONE |
+| 7 | Failure-pattern memory across runs (per model / failure type) | TODO — waiting for real-task traces |
+| 7 | Model can declare a goal unreachable | TODO — waiting for real-task traces |
+| 7 | Lighter per-call context (tool schemas, history) — real traces show ~6–9k prompt tokens per call | TODO |
 
 ### Launcher Updates
 - vibe-local.sh: Updated to use vibe-coder.py directly (no proxy)
