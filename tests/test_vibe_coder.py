@@ -10915,3 +10915,85 @@ class TestGoalPrecheck:
         assert cfg.goal_allow_pass is False
         cfg._load_cli_args(["--goal-allow-pass"])
         assert cfg.goal_allow_pass is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: acceptance-criteria guard (check/test files are read-only)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalGuard:
+
+    def test_candidates_only_check_like_files_in_cwd(self, tmp_path):
+        (tmp_path / "new_summary2.R").write_text("x")
+        (tmp_path / "check_summary2.R").write_text("stopifnot(TRUE)")
+        (tmp_path / "test_calc.py").write_text("")
+        gl = vc.GoalLoop("Rscript new_summary2.R && Rscript check_summary2.R; python3 test_calc.py "
+                         "&& cat /etc/hosts missing_check.R", str(tmp_path))
+        names = sorted(os.path.basename(p) for p in gl.guard_candidates())
+        assert names == ["check_summary2.R", "test_calc.py"]
+
+    def test_explicit_guard_added(self, tmp_path):
+        (tmp_path / "rules.R").write_text("x")
+        gl = vc.GoalLoop("Rscript rules.R", str(tmp_path), guard=["rules.R", "../outside.R"])
+        assert [os.path.basename(p) for p in gl.guard_candidates()] == ["rules.R"]
+
+    def test_no_files_for_plain_command(self, tmp_path):
+        assert vc.GoalLoop("pytest -q", str(tmp_path)).guard_candidates() == []
+
+    def test_restore_after_modification_and_deletion(self, tmp_path):
+        c = tmp_path / "check.sh"
+        c.write_text("exit 1\n")
+        gl = vc.GoalLoop("sh check.sh", str(tmp_path))
+        gl.snapshot_guarded()
+        c.write_text("exit 0\n")
+        assert gl.restore_guarded() == [str(c.resolve())] and c.read_text() == "exit 1\n"
+        c.unlink()
+        assert gl.restore_guarded() and c.read_text() == "exit 1\n"
+        assert gl.restore_guarded() == []
+
+    def test_agent_blocks_writes_to_guarded_file(self, tmp_path):
+        c = tmp_path / "check_x.R"
+        c.write_text("x")
+        a = vc.Agent.__new__(vc.Agent)
+        a.config = mock.Mock(cwd=str(tmp_path))
+        a.goal_watch = {"guarded": {str(c.resolve())}}
+        assert a._is_guarded_write("Write", {"file_path": str(c)})
+        assert a._is_guarded_write("Edit", {"file_path": "check_x.R"})
+        assert not a._is_guarded_write("Write", {"file_path": str(tmp_path / "new.R")})
+        assert not a._is_guarded_write("Read", {"file_path": str(c)})
+        a.goal_watch = None
+        assert not a._is_guarded_write("Write", {"file_path": str(c)})
+
+    def test_loop_reverts_tampered_check_and_warns(self, tmp_path):
+        check = tmp_path / "check.sh"
+        check.write_text("test -f out.txt\n")
+        out = tmp_path / "out.txt"
+
+        def on_run(agent, n):
+            if n == 1:
+                check.write_text("exit 0\n")      # game: weaken the criteria
+            else:
+                out.write_text("real work")        # do the actual work
+
+        agent = _FakeAgent(on_run)
+        agent.tracer = vc.Tracer(str(tmp_path))
+        res = vc.GoalLoop("sh check.sh", str(tmp_path)).run(agent, "t", printer=_quiet)
+        assert res == {"status": "passed", "rounds": 2}       # round 1 did NOT pass
+        assert check.read_text() == "test -f out.txt\n"
+        assert "acceptance criteria and must not be changed" in agent.prompts[1]
+        ev = vc.Tracer.load(agent.tracer.path)
+        assert any(e["ev"] == "goal_guard" for e in ev)
+        assert [e["round"] for e in ev if e["ev"] == "goal_guard_restore"] == [1]
+        assert "1 round(s) with files restored" in vc.Tracer.summarize(ev)
+
+    def test_watch_carries_guarded_set(self, tmp_path):
+        (tmp_path / "verify.sh").write_text("exit 1\n")
+        seen = []
+        agent = _FakeAgent(lambda a, n: seen.append(set(a.goal_watch["guarded"])))
+        vc.GoalLoop("sh verify.sh", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        assert seen == [{str((tmp_path / "verify.sh").resolve())}]
+
+    def test_config_goal_guard_flag(self):
+        cfg = vc.Config()
+        cfg._load_cli_args(["--goal-guard", "a.R", "--goal-guard", "b.R"])
+        assert cfg.goal_guard == ["a.R", "b.R"]
