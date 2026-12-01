@@ -4178,6 +4178,10 @@ class SubAgentTool(Tool):
                                f"round was reached. Partial notes: {last_text[:1500]}")
                 _sub_status = "step_limit"
                 break
+            try:
+                _sctx = context_breakdown(messages, schemas)
+            except Exception:
+                _sctx = None
             _t0 = time.time()
             try:
                 resp = self._client.chat_sync(
@@ -4196,7 +4200,7 @@ class SubAgentTool(Tool):
                             prompt_tokens=_u.get("prompt_tokens", 0),
                             completion_tokens=_u.get("completion_tokens", 0),
                             tool_calls=len(resp.get("tool_calls") or []),
-                            text_chars=len(resp.get("content") or ""))
+                            text_chars=len(resp.get("content") or ""), ctx=_sctx)
 
             text = resp.get("content", "")
             tool_calls = resp.get("tool_calls", [])
@@ -4704,6 +4708,56 @@ class AutoTestRunner:
 # Tracer — structured run log (.vibe/trace.jsonl) for observability
 # ════════════════════════════════════════════════════════════════════════════════
 
+_CTX_PARTS = ("system", "tools", "user", "assistant", "tool_results")
+
+
+def context_breakdown(messages, tools=None):
+    """Size (in characters) of what one LLM call reads, split by component.
+
+    system / tools (JSON schemas) / user / assistant (text + tool-call args) /
+    tool_results, plus n_msgs, n_tools and the largest single tool result.
+    Images in multipart content are not counted (their token cost is fixed)."""
+    def clen(c):
+        if c is None:
+            return 0
+        if isinstance(c, str):
+            return len(c)
+        if isinstance(c, list):
+            total = 0
+            for part in c:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        total += len(str(part.get("text", "")))
+                else:
+                    total += len(str(part))
+            return total
+        return len(str(c))
+
+    out = {k: 0 for k in _CTX_PARTS}
+    try:
+        out["tools"] = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    except (TypeError, ValueError):
+        out["tools"] = 0
+    out["n_tools"] = len(tools or [])
+    out["max_tool_result"] = 0
+    role_key = {"system": "system", "user": "user", "assistant": "assistant", "tool": "tool_results"}
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        n = clen(m.get("content"))
+        if role == "assistant" and m.get("tool_calls"):
+            try:
+                n += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+            except (TypeError, ValueError):
+                pass
+        out[role_key.get(role, "user")] += n
+        if role == "tool":
+            out["max_tool_result"] = max(out["max_tool_result"], n)
+    out["n_msgs"] = len(messages or [])
+    return out
+
+
 class Tracer:
     """Append-only JSONL trace of agent runs: LLM calls, tool calls, goal rounds.
 
@@ -4817,6 +4871,35 @@ class Tracer:
         return units[-max(1, n):]
 
     @staticmethod
+    def context_lines(llm_events):
+        """Summary lines for the context breakdown of the main agent's LLM calls."""
+        calls = [e for e in llm_events if isinstance(e.get("ctx"), dict) and not e.get("sub")]
+        if not calls:
+            return []
+
+        def total(c):
+            return sum(int(c.get(k) or 0) for k in _CTX_PARTS)
+
+        def k(n):
+            return f"{n / 1000:.1f}k" if n >= 1000 else str(int(n))
+
+        sums = {key: sum(int(e["ctx"].get(key) or 0) for e in calls) for key in _CTX_PARTS}
+        grand = sum(sums.values()) or 1
+        avg = grand / len(calls)
+        labels = {"system": "system", "tools": "tool schemas", "user": "user",
+                  "assistant": "assistant", "tool_results": "tool results"}
+        shares = " · ".join(f"{labels[key]} {sums[key] * 100 / grand:.0f}%" for key in _CTX_PARTS)
+        first, last = total(calls[0]["ctx"]), total(calls[-1]["ctx"])
+        biggest = max(int(e["ctx"].get("max_tool_result") or 0) for e in calls)
+        lines = [f"  Context per call (main agent, chars): avg {k(avg)}  ({shares})",
+                 f"    first call {k(first)} → last call {k(last)}; "
+                 f"{calls[-1]['ctx'].get('n_tools', '?')} tool schemas; largest tool result {k(biggest)}"]
+        ptok = sum(int(e.get("prompt_tokens") or 0) for e in calls)
+        if ptok:
+            lines.append(f"    ≈ {grand / ptok:.1f} chars per prompt token")
+        return lines
+
+    @staticmethod
     def summarize(unit_events):
         """Human-readable summary of one unit (list of events)."""
         if not unit_events:
@@ -4851,6 +4934,7 @@ class Tracer:
         sub_tools = [e for e in tools if e.get("sub")]
         sub_txt = (f", incl. {len(sub_llm)} in sub-agents" if sub_llm else "")
         lines.append(f"  LLM calls: {len(llm)}  ({llm_ms / 1000:.1f}s, tokens {p_tok}→{c_tok}{sub_txt})")
+        lines.extend(Tracer.context_lines(llm))
         errs = [t for t in tools if not t.get("ok", True)]
         sub_t = (f", incl. {len(sub_tools)} in sub-agents" if sub_tools else "")
         lines.append(f"  Tool calls: {len(tools)}  ({tool_ms / 1000:.1f}s, errors {len(errs)}{sub_t})")
@@ -7661,6 +7745,10 @@ class Agent:
                 _steps = iteration + 1
                 with self._step_lock:
                     self._steps_used += 1
+                try:
+                    _ctx = context_breakdown(self.session.get_messages(), tools)
+                except Exception:
+                    _ctx = None
                 _llm_t0 = time.time()
                 for retry in range(self.MAX_RETRIES + 1):
                     try:
@@ -7711,7 +7799,8 @@ class Agent:
                                  dur_ms=int((time.time() - _llm_t0) * 1000),
                                  prompt_tokens=_usage.get("prompt_tokens", 0),
                                  completion_tokens=_usage.get("completion_tokens", 0),
-                                 tool_calls=len(tool_calls or []), text_chars=len(text or ""))
+                                 tool_calls=len(tool_calls or []), text_chars=len(text or ""),
+                                 ctx=_ctx)
 
                 # Reconcile token estimate with actual usage from API
                 # Skip reconciliation right after compaction to avoid drift
