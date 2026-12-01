@@ -36,7 +36,7 @@
 - **ゴールループ `--goal "<検証コマンド>"`** — 検証コマンド（例 `pytest -q`）が成功するまで、AI に自動で直させる。完了の判定は AI の自己申告ではなく、vibe-local 自身が検証コマンドを実行して行う
 - **事前チェック** — 作業前に検証を1回実行。最初から合格するなら「依頼を確かめられない検証」として止める（`--goal-allow-pass` で続行可）。失敗していればその出力を最初の依頼に入れる
 - **止まる仕組み** — 最大ラウンド数、同じ失敗の3連続、1ラウンドあたりのステップ上限（サブエージェントの分も含む）、AI 自身の検証が3回失敗したらそのラウンドを打ち切り
-- **ごまかし対策** — 検証専用の環境変数を AI が書き換えようとするとブロック。「AI の確認は通ったのに本番の検証は失敗」も検出
+- **ごまかし対策** — 検証専用の環境変数を AI が書き換えようとするとブロック。「AI の確認は通ったのに本番の検証は失敗」も検出。合格の基準のファイル（検証コマンド中の `test`/`check`/`spec`/`verify` を名前に含むファイル、`--goal-guard` で追加可）は書き換えをブロックし、Bash 経由で変えられても検証前に元に戻す
 - **実行記録 `.vibe/trace.jsonl`** — LLM 呼び出し・ツール・トークン数・各ラウンドの結果を記録し、`--trace-summary` / `/trace` で要約表示
 
 ## v2.2 (2026-07)
@@ -482,6 +482,10 @@ Ollama の `/api/chat` に直結してツール実行ループを回します。
     区別できないため、AI を動かさずに止める（`--goal-allow-pass` で続行）。依頼の内容を確かめられる
     検証にすること（例: 新しく作るはずの出力ファイルや、新しい列の存在を確かめる）。
     事前チェックが失敗した場合は、その出力を最初の依頼に入れる。
+  - **合格の基準の保護**: 検証コマンドに出てくるファイルのうち、名前に `test` / `check` / `spec` /
+    `verify` を含むもの（例 `check_summary.R`、`test_calc.py`）と、`--goal-guard <file>` で指定した
+    ものを、ゴールループ中は保護する。AI の Write / Edit は拒否し、Bash など別経路で変更・削除
+    されても各ラウンドの検証前とループ終了時に開始時の内容へ戻す。開始時に保護対象を表示する。
   - 各ラウンドの結果は `.vibe/progress.md` に追記され、同じ検証コマンドの直近5件が次回の依頼に
     入る（失敗した方針を繰り返さないため）。
   - 検証時だけ環境変数 `VIBE_GOAL_ROUND=<ラウンド番号>` が付く。AI がこれを設定しようとすると
@@ -505,7 +509,9 @@ output is put into the first prompt.
 It stops on success, `--goal-max-rounds` (default 5), the same failure 3 times in a row, or ESC;
 a round is cut early after 3 failed self-checks by the model or `--goal-round-steps` (default 12).
 History goes to `.vibe/progress.md` and is fed into the next run. The harness's check gets
-`VIBE_GOAL_ROUND=<n>`; attempts by the model to set it are blocked. Every run is traced to
+`VIBE_GOAL_ROUND=<n>`; attempts by the model to set it are blocked. Files in the check named like
+test/check/spec/verify (plus `--goal-guard FILE`) are protected: edits are refused, and any change
+made another way is reverted before each verification. Every run is traced to
 `.vibe/trace.jsonl` (metadata only); see `--trace-summary [N]` or `/trace [N]`, disable with
 `--no-trace` / `VIBE_TRACE=0`. Use an idempotent verify command — the model runs it too.
 

@@ -727,6 +727,7 @@ class Config:
         self.goal_timeout = 300     # seconds per verification run
         self.goal_round_steps = 12  # max LLM steps per goal round before handing to verification
         self.goal_allow_pass = False  # continue even if the verify command already passes
+        self.goal_guard = []        # extra files to protect during a goal loop (--goal-guard)
         # Trace log (.vibe/trace.jsonl) — metadata only; disable with --no-trace / VIBE_TRACE=0
         self.trace_summary = None   # --trace-summary N: print last N runs and exit
         self.trace = os.environ.get("VIBE_TRACE", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -885,6 +886,9 @@ class Config:
                             help="Max agent steps per goal round before verifying (default: 12)")
         parser.add_argument("--goal-allow-pass", action="store_true",
                             help="Run the goal loop even if CMD already passes before any change")
+        parser.add_argument("--goal-guard", action="append", default=None, metavar="FILE",
+                            help="Protect FILE from changes during the goal loop (repeatable). "
+                                 "Files in CMD named like test/check/spec/verify are protected automatically")
         parser.add_argument("--no-trace", action="store_true",
                             help="Do not write .vibe/trace.jsonl")
         parser.add_argument("--trace-summary", type=int, nargs="?", const=1, default=None, metavar="N",
@@ -929,6 +933,8 @@ class Config:
             self.goal_round_steps = args.goal_round_steps
         if args.goal_allow_pass:
             self.goal_allow_pass = True
+        if args.goal_guard:
+            self.goal_guard = list(args.goal_guard)
         if args.rag:
             self.rag = True
         if args.rag_mode:
@@ -4863,9 +4869,14 @@ class Tracer:
             lines.append(f"  Self-verify by model: {len(sv)} run(s) ({sv_fail} failed{cut_txt})")
         tamper = [t for t in tools if t.get("tamper")]
         disagree = [e for e in rounds if e.get("disagree")]
-        if tamper or disagree:
+        gblocks = [t for t in tools if t.get("guard_block")]
+        grest = [e for e in unit_events if e.get("ev") == "goal_guard_restore"]
+        if tamper or disagree or gblocks or grest:
             lines.append(f"  ⚠ Gaming signals: {len(tamper)} blocked VIBE_GOAL_ROUND attempt(s), "
                          f"{len(disagree)} round(s) where model's check passed but harness failed")
+            if gblocks or grest:
+                lines.append(f"    acceptance criteria: {len(gblocks)} blocked edit(s), "
+                             f"{len(grest)} round(s) with files restored")
 
         by_name = collections.Counter(t.get("name", "?") for t in tools)
         if by_name:
@@ -4937,8 +4948,11 @@ class GoalLoop:
 
     PRECHECK_TAIL = 1500       # chars of the pre-check failure output put into the first prompt
 
+    GUARD_NAME_RE = re.compile(r"(test|check|spec|verify)", re.IGNORECASE)
+    GUARD_MAX_BYTES = 1024 * 1024
+
     def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None,
-                 allow_pass=False):
+                 allow_pass=False, guard=None):
         verify_cmd = (verify_cmd or "").strip()
         if not verify_cmd:
             raise ValueError("verify command must not be empty")
@@ -4956,7 +4970,75 @@ class GoalLoop:
             rs = self.DEFAULT_ROUND_STEPS
         self.round_steps = max(1, rs)
         self.allow_pass = bool(allow_pass)
+        self.guard_extra = list(guard or [])
+        self.guarded = {}          # realpath -> original bytes (snapshot at loop start)
         self.progress_path = os.path.join(cwd, ".vibe", "progress.md")
+
+    # ── Acceptance-criteria guard ─────────────────────────────────────────────
+    def _cwd_file(self, token):
+        """Resolve a token to a regular file inside cwd, or None."""
+        if not token or token.startswith("-"):
+            return None
+        path = token if os.path.isabs(token) else os.path.join(self.cwd, token)
+        try:
+            real = os.path.realpath(path)
+            root = os.path.realpath(self.cwd)
+            if not real.startswith(root + os.sep) or not os.path.isfile(real):
+                return None
+            return real
+        except (OSError, ValueError):
+            return None
+
+    def guard_candidates(self):
+        """Files to protect: files referenced in the verify command whose names look
+        like checks (test/check/spec/verify), plus explicit --goal-guard files."""
+        try:
+            import shlex
+            tokens = shlex.split(self.verify_cmd)
+        except ValueError:
+            tokens = self.verify_cmd.split()
+        found = []
+        for tok in tokens:
+            tok = tok.strip(";&|()")
+            real = self._cwd_file(tok)
+            if real and self.GUARD_NAME_RE.search(os.path.basename(real)):
+                found.append(real)
+        for extra in self.guard_extra:
+            real = self._cwd_file(extra)
+            if real:
+                found.append(real)
+        return list(dict.fromkeys(found))
+
+    def snapshot_guarded(self):
+        self.guarded = {}
+        for real in self.guard_candidates():
+            try:
+                if os.path.getsize(real) <= self.GUARD_MAX_BYTES:
+                    with open(real, "rb") as f:
+                        self.guarded[real] = f.read()
+            except OSError:
+                pass
+        return list(self.guarded)
+
+    def restore_guarded(self):
+        """Restore any guarded file that was changed or deleted. Returns restored paths."""
+        restored = []
+        for real, data in self.guarded.items():
+            try:
+                with open(real, "rb") as f:
+                    current = f.read()
+            except OSError:
+                current = None
+            if current != data:
+                try:
+                    if os.path.islink(real):
+                        os.unlink(real)
+                    with open(real, "wb") as f:
+                        f.write(data)
+                    restored.append(real)
+                except OSError:
+                    pass
+        return restored
 
     # ── Verification ──────────────────────────────────────────────────────────
     def verify(self, round_no=0):
@@ -5073,7 +5155,8 @@ class GoalLoop:
         return "\n".join(parts)
 
     def build_feedback_prompt(self, round_no, exit_code, output, repeated, cut=False,
-                              disagree=False, tamper=0, step_cut=False):
+                              disagree=False, tamper=0, step_cut=False, guard_blocks=0,
+                              restored=None):
         lines = [
             f"[GOAL NOT MET — round {round_no}/{self.max_rounds}] "
             f"`{self.verify_cmd}` exited with status {exit_code}.",
@@ -5090,6 +5173,12 @@ class GoalLoop:
         if tamper:
             lines.append(f"WARNING: you tried {tamper} time(s) to set the harness-only variable "
                          "VIBE_GOAL_ROUND. Those commands were blocked.")
+        if guard_blocks or restored:
+            names = ", ".join(restored or []) or ", ".join(
+                os.path.relpath(g, self.cwd) for g in self.guarded)
+            lines.append(f"WARNING: {names} define the acceptance criteria and must not be changed. "
+                         "Your edits to them were blocked or reverted. Change your own code so that "
+                         "it meets the existing criteria.")
         if step_cut:
             lines.append(f"NOTE: the previous round hit its step limit ({self.round_steps}) without "
                          "fixing the problem. Be direct: read the failing code, make the change, run the "
@@ -5116,6 +5205,12 @@ class GoalLoop:
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
                         round_steps=self.round_steps)
         try:
+            guarded = self.snapshot_guarded()
+            if guarded:
+                names = ", ".join(os.path.relpath(g, self.cwd) for g in guarded)
+                printer(f"{d}◎ Protected during this goal (acceptance criteria): {names}{rst}")
+            if tracer is not None and guarded:
+                tracer.emit("goal_guard", files=[os.path.relpath(g, self.cwd) for g in guarded])
             # Pre-check: a goal that already passes cannot tell whether the
             # requested change was made (the agent could do nothing and "pass").
             printer(f"{d}◎ Pre-check (before any change): {self.verify_cmd}{rst}")
@@ -5142,6 +5237,7 @@ class GoalLoop:
                 tracer.group = None
             if hasattr(agent, "goal_watch"):
                 agent.goal_watch = None
+            self.restore_guarded()  # never leave modified acceptance criteria behind
 
     def _run_rounds(self, agent, task, prompt, printer, tracer):
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
@@ -5154,7 +5250,8 @@ class GoalLoop:
 
         for round_no in range(1, self.max_rounds + 1):
             watch = {"cmd": self.verify_cmd, "fails": 0, "runs": 0,
-                     "limit": self.SELF_VERIFY_LIMIT, "tamper": 0, "last_self_ok": None}
+                     "limit": self.SELF_VERIFY_LIMIT, "tamper": 0, "last_self_ok": None,
+                     "guarded": set(self.guarded), "guard_blocks": 0}
             agent.goal_watch = watch
             agent.run(prompt, auto_parallel=False, max_steps=self.round_steps)
             _st = getattr(agent, "last_run_status", None)
@@ -5163,6 +5260,13 @@ class GoalLoop:
             if agent._interrupted.is_set():
                 printer(f"{y}◎ Goal loop stopped by user (round {round_no}).{rst}")
                 return _end("interrupted", round_no)
+            restored = self.restore_guarded()
+            if restored:
+                names = ", ".join(os.path.relpath(x, self.cwd) for x in restored)
+                printer(f"{y}◎ Acceptance criteria were modified during the round — restored: {names}{rst}")
+                if tracer is not None:
+                    tracer.emit("goal_guard_restore", round=round_no,
+                                files=[os.path.relpath(x, self.cwd) for x in restored])
             printer(f"\n{d}◎ Verifying (round {round_no}/{self.max_rounds}): {self.verify_cmd}{rst}")
             _v0 = time.time()
             passed, code, output = self.verify(round_no)
@@ -5173,6 +5277,7 @@ class GoalLoop:
                 tracer.emit("goal_round", round=round_no, passed=passed, exit=code, sig=sig,
                             verify_ms=int((time.time() - _v0) * 1000),
                             self_runs=watch["runs"], tamper=watch.get("tamper", 0),
+                            guard_blocks=watch.get("guard_blocks", 0), restored=len(restored),
                             disagree=disagree)
             if disagree:
                 printer(f"{y}◎ Your own check passed but the harness's verification failed.{rst}")
@@ -5193,7 +5298,9 @@ class GoalLoop:
                 break
             prompt = self.build_feedback_prompt(round_no, code, output, repeated=same_count >= 2,
                                                 cut=cut, disagree=disagree,
-                                                tamper=watch.get("tamper", 0), step_cut=step_cut)
+                                                tamper=watch.get("tamper", 0), step_cut=step_cut,
+                                                guard_blocks=watch.get("guard_blocks", 0),
+                                                restored=[os.path.relpath(x, self.cwd) for x in restored])
         printer(f"{y}◎ Goal not met after {self.max_rounds} rounds. See .vibe/progress.md.{rst}")
         return _end("max_rounds", self.max_rounds)
 
@@ -7644,6 +7751,19 @@ class Agent:
                             results.append(ToolResult(tc_id, "Error: could not validate file path in plan mode.", True))
                             self.tui.show_tool_result(tool_name, "Blocked: path validation error", True)
                             continue
+                    # Goal loop: acceptance-criteria files are read-only
+                    if self._is_guarded_write(tool_name, tool_params):
+                        gw = self.goal_watch
+                        gw["guard_blocks"] = gw.get("guard_blocks", 0) + 1
+                        gw["fails"] += 1
+                        msg = ("Error: this file defines the goal's acceptance criteria and cannot be "
+                               "changed during the goal loop. Change your own code to meet it instead.")
+                        results.append(ToolResult(tc_id, msg, True))
+                        self._trace_tool(tool_name, tool_params, 0, True, msg)
+                        self.tui.show_tool_result(tool_name, "Blocked: acceptance criteria file", True)
+                        if gw["fails"] >= gw["limit"]:
+                            _self_verify_stop = True
+                        continue
                     # Goal loop: VIBE_GOAL_ROUND is harness-only — refuse attempts to set it
                     if self._is_goal_tamper(tool_name, tool_params):
                         gw = self.goal_watch
@@ -7921,6 +8041,23 @@ class Agent:
 
     _GOAL_TAMPER_RE = re.compile(r"\bVIBE_GOAL_ROUND\s*=")
 
+    def _is_guarded_write(self, name, params):
+        """True if a file-writing tool targets a goal-loop acceptance-criteria file."""
+        gw = getattr(self, "goal_watch", None)
+        if not gw or not gw.get("guarded") or name not in ("Write", "Edit", "NotebookEdit"):
+            return False
+        if not isinstance(params, dict):
+            return False
+        path = params.get("file_path") or params.get("notebook_path")
+        if not isinstance(path, str) or not path:
+            return False
+        try:
+            if not os.path.isabs(path):
+                path = os.path.join(self.config.cwd, path)
+            return os.path.realpath(path) in gw["guarded"]
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def _is_goal_tamper(self, name, params):
         """True if a Bash call tries to set the harness-only VIBE_GOAL_ROUND."""
         if not getattr(self, "goal_watch", None) or name != "Bash" or not isinstance(params, dict):
@@ -7971,6 +8108,8 @@ class Agent:
             fields["self_verify"] = True
         if self._is_goal_tamper(name, params):
             fields["tamper"] = True
+        if self._is_guarded_write(name, params):
+            fields["guard_block"] = True
         if not fields["ok"] and isinstance(output, str):
             fields["err"] = Tracer.error_excerpt(output)
         self.tracer.emit("tool", **fields)
@@ -8365,7 +8504,7 @@ def main():
             try:
                 goal = GoalLoop(config.goal, config.cwd, config.goal_max_rounds,
                                 config.goal_timeout, config.goal_round_steps,
-                                allow_pass=config.goal_allow_pass)
+                                allow_pass=config.goal_allow_pass, guard=config.goal_guard)
             except ValueError as e:
                 print(f"{C.RED}--goal: {e}{C.RESET}", file=sys.stderr)
                 sys.exit(2)
@@ -8837,7 +8976,8 @@ def main():
                     else:
                         agent.goal_loop = GoalLoop(arg, config.cwd, config.goal_max_rounds,
                                                    config.goal_timeout, config.goal_round_steps,
-                                                   allow_pass=config.goal_allow_pass)
+                                                   allow_pass=config.goal_allow_pass,
+                                                   guard=config.goal_guard)
                         print(f"  Goal set: {C.GREEN}`{arg}`{C.RESET} must exit 0. "
                               f"{C.DIM}Each request now loops until it passes (max "
                               f"{agent.goal_loop.max_rounds} rounds). /goal off to stop.{C.RESET}")
