@@ -11024,7 +11024,7 @@ class TestGoalFileReport:
         vc.GoalLoop("sh check_x.sh", str(tmp_path)).run(agent, "t", printer=lines.append)
         text = "\n".join(str(l) for l in lines)
         assert "New files created during this goal (2)" in text
-        assert "test_script.R  ← looks like a scratch file" in text
+        assert "test_script.R  ← looks like a scratch/self-check file" in text
         assert os.path.join("out", "r.txt") in text
         assert "Existing files modified during this goal (1)" in text and "data.csv" in text
         assert "noise" not in text
@@ -11112,3 +11112,44 @@ class TestContextBreakdown:
     def test_no_context_lines_for_old_traces(self):
         out = vc.Tracer.summarize([{"ev": "llm", "run": "r", "prompt_tokens": 5}])
         assert "Context per call" not in out
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: tool allowlist (smaller tool schemas per call)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalTools:
+
+    def test_default_tools_and_override(self, tmp_path):
+        assert vc.GoalLoop("x", str(tmp_path)).tools == ("Read", "Write", "Edit", "Bash", "Glob", "Grep")
+        assert vc.GoalLoop("x", str(tmp_path), tools=["Read", "Bash"]).tools == ("Read", "Bash")
+
+    def test_watch_carries_tools(self, tmp_path):
+        seen = []
+        agent = _FakeAgent(lambda a, n: seen.append(set(a.goal_watch["tools"])))
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        assert seen == [{"Read", "Write", "Edit", "Bash", "Glob", "Grep"}]
+        assert agent.goal_watch is None
+
+    def test_registry_filtering_shrinks_schemas(self):
+        reg = vc.ToolRegistry().register_defaults()
+        allowed = set(vc.GoalLoop.DEFAULT_TOOLS)
+        full = reg.get_schemas()
+        kept = [t for t in full if t.get("function", {}).get("name") in allowed]
+        assert {t["function"]["name"] for t in kept} == allowed
+        assert len(json.dumps(kept)) < len(json.dumps(full)) * 0.75
+
+    def test_new_check_like_files_flagged(self, tmp_path):
+        lines = []
+        gl = vc.GoalLoop("x", str(tmp_path))
+        gl.report_file_changes(["verify_stats.R", "out/stats.csv"], [], lines.append)
+        text = "\n".join(map(str, lines))
+        assert "verify_stats.R  ← looks like a scratch/self-check file" in text
+        assert "out/stats.csv\n" in text + "\n" and "out/stats.csv  ←" not in text
+
+    def test_config_goal_tools_flag(self):
+        cfg = vc.Config()
+        assert cfg.goal_tools is None
+        cfg._load_cli_args(["--goal-tools", "Read, Bash ,Edit"])
+        assert cfg.goal_tools == ["Read", "Bash", "Edit"]
