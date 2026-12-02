@@ -11510,3 +11510,69 @@ class TestWeakCheck:
         lines = []
         vc.GoalLoop("pytest -q", str(tmp_path), max_rounds=1).run(_FakeAgent(), "t", printer=lines.append)
         assert "Weak check" not in "\n".join(map(str, lines))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: package installs / network access blocked by default
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalNetworkBlock:
+
+    @pytest.mark.parametrize("cmd", [
+        "Rscript -e \"install.packages('rmcorr', repos='https://cran.rstudio.com/')\"",
+        "Rscript -e \"remotes::install_github('a/b')\"",
+        "pip3 install pandas", "python3 -m pip install x", "uv pip install x", "conda install numpy",
+        "npm i lodash", "yarn add x", "npx something", "brew install jq", "apt-get install -y x",
+        "curl -s https://x", "cd /x && curl -O https://x", "sudo wget http://x", "echo $(curl x)",
+        "ssh host", "scp a host:b", "git clone https://github.com/a/b", "git pull",
+        "python3 -c 'import requests; requests.get(1)'",
+        "Rscript -e \"d <- read.csv('https://x/a.csv')\"",
+        "Rscript -e \"download.file('https://x', 'a')\"",
+    ])
+    def test_detected(self, cmd):
+        assert vc.network_command_label(cmd)
+
+    @pytest.mark.parametrize("cmd", [
+        "Rscript sleep_fatigue_rmcorr.R", "Rscript check_x.R && test -s out/a.csv",
+        "grep -n curl script.R", "grep -rn 'https://' .", "echo see https://example.com",
+        "ls -la", "cat notes_about_curling.txt", "git status", "git diff", "R -e 'library(rmcorr)'",
+        "python3 -m pytest -q", "pytest -q",
+    ])
+    def test_not_detected(self, cmd):
+        assert vc.network_command_label(cmd) is None
+
+    def test_agent_blocks_only_in_goal_loop_unless_allowed(self):
+        a = vc.Agent.__new__(vc.Agent)
+        a.goal_watch = {"allow_network": False}
+        assert a._goal_network_label("Bash", {"command": "pip install x"}) == "pip install"
+        assert a._goal_network_label("Read", {"command": "pip install x"}) is None
+        a.goal_watch = {"allow_network": True}
+        assert a._goal_network_label("Bash", {"command": "pip install x"}) is None
+        a.goal_watch = None
+        assert a._goal_network_label("Bash", {"command": "pip install x"}) is None
+
+    def test_watch_prompt_and_banner(self, tmp_path):
+        seen = []
+        agent = _FakeAgent(lambda a, n: seen.append(a.goal_watch["allow_network"]))
+        lines = []
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=lines.append)
+        assert seen == [False]
+        assert "network/installs: blocked" in "\n".join(map(str, lines))
+        assert "Do not install packages or access the network" in agent.prompts[0]
+        agent2 = _FakeAgent()
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1, allow_network=True).run(agent2, "t", printer=_quiet)
+        assert "Installing packages and network access are allowed" in agent2.prompts[0]
+
+    def test_blocked_attempts_become_a_lesson(self, tmp_path):
+        def on_run(agent, n):
+            agent.goal_watch["net_blocks"] = 2
+            agent.goal_watch["net_labels"] = ["install.packages", "install.packages"]
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(_FakeAgent(on_run), "t", printer=_quiet)
+        _, auto = vc.GoalLoop("x", str(tmp_path)).load_lessons()
+        assert "network" in auto and "(install.packages)" in auto["network"]["text"]
+
+    def test_config_flag(self):
+        cfg = vc.Config()
+        assert cfg.goal_allow_network is False
+        cfg._load_cli_args(["--goal-allow-network"])
+        assert cfg.goal_allow_network is True

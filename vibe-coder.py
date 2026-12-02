@@ -732,6 +732,7 @@ class Config:
         self.goal_allow_pass = False  # continue even if the verify command already passes
         self.goal_guard = []        # extra files to protect during a goal loop (--goal-guard)
         self.goal_tools = None      # tool names offered during a goal loop (None = GoalLoop.DEFAULT_TOOLS)
+        self.goal_allow_network = False  # allow package installs / network commands in goal loops
         # Trace log (.vibe/trace.jsonl) — metadata only; disable with --no-trace / VIBE_TRACE=0
         self.trace_summary = None   # --trace-summary N: print last N runs and exit
         self.trace = os.environ.get("VIBE_TRACE", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -893,6 +894,9 @@ class Config:
         parser.add_argument("--goal-tools", default=None, metavar="LIST",
                             help="Comma-separated tools offered during the goal loop "
                                  "(default: Read,Write,Edit,Bash,Glob,Grep)")
+        parser.add_argument("--goal-allow-network", action="store_true",
+                            help="Allow package installs and network commands (curl, pip install, "
+                                 "install.packages, …) during the goal loop (blocked by default)")
         parser.add_argument("--goal-guard", action="append", default=None, metavar="FILE",
                             help="Protect FILE from changes during the goal loop (repeatable). "
                                  "Files in CMD named like test/check/spec/verify are protected automatically")
@@ -944,6 +948,8 @@ class Config:
             self.goal_guard = list(args.goal_guard)
         if args.goal_tools:
             self.goal_tools = [t.strip() for t in args.goal_tools.split(",") if t.strip()]
+        if args.goal_allow_network:
+            self.goal_allow_network = True
         if args.rag:
             self.rag = True
         if args.rag_mode:
@@ -1286,6 +1292,48 @@ _GOAL_DROP_RULE_PREFIXES = (
     "12. NEVER fabricate URLs",                      # web
     "15. If the user says a simple greeting",        # chat
 )
+
+
+# Package installs and network access in Bash commands (blocked during goal loops
+# unless --goal-allow-network). Matches on the whole command string, so it also
+# catches code passed inline (Rscript -e "...", python3 -c "...").
+_NETWORK_PATTERNS = [
+    (r"\binstall\.packages\s*\(", "install.packages"),
+    (r"\b(?:remotes|devtools|pak|BiocManager)::\w*install\w*", "R package install"),
+    (r"\bpak::(?:pak|pkg_install)\b", "R package install"),
+    (r"\bdownload\.file\s*\(", "download.file"),
+    (r"\b(?:pip3?|pipx)\s+install\b", "pip install"),
+    (r"\bpython[0-9.]*\s+-m\s+pip\s+install\b", "pip install"),
+    (r"\buv\s+(?:pip\s+install|add|sync)\b", "uv install"),
+    (r"\b(?:poetry|pdm|hatch)\s+(?:add|install)\b", "python package install"),
+    (r"\b(?:conda|mamba|micromamba)\s+(?:install|create|update)\b", "conda install"),
+    (r"\bnpm\s+(?:install|i|add|ci|update)\b", "npm install"),
+    (r"\b(?:yarn|pnpm)\s+(?:add|install|dlx)\b", "yarn/pnpm install"),
+    (r"\bnpx\s", "npx"),
+    (r"\b(?:brew|port)\s+(?:install|upgrade|reinstall)\b", "brew install"),
+    (r"\b(?:apt|apt-get|yum|dnf|apk|zypper|pacman)\s+(?:install|add|-S)\b", "system package install"),
+    (r"\b(?:gem|cargo|go)\s+(?:install|get)\b", "package install"),
+    # network commands only in command position (not e.g. "grep curl file")
+    (r"(?:^|[;&|(`]|\$\()\s*(?:(?:sudo|env|nohup|time|xargs)\s+(?:-\S+\s+)*)?"
+     r"(?:curl|wget|aria2c|ftp|sftp|scp|ssh|rsync|nc|ncat|telnet)\b", "network command"),
+    (r"\bgit\s+(?:clone|fetch|pull|push|submodule\s+update)\b", "git network"),
+    (r"\b(?:urllib\.request|urllib3|requests\.(?:get|post)|httpx|http\.client)\b", "python network"),
+    (r"\b(?:httr2?|curl)::|\burl\s*\(\s*[\"']https?://", "R network"),
+    (r"\b(?:read\.\w+|read_\w+|fread|readLines|source|load)\s*\(\s*[\"']https?://", "read from URL"),
+    (r"\b(?:pd\.read_\w+|open_url|urlopen)\s*\(\s*[\"']https?://", "read from URL"),
+]
+_NETWORK_RE = [(re.compile(p), label) for p, label in _NETWORK_PATTERNS]
+
+
+def network_command_label(command):
+    """Return a short label if a shell command installs packages or uses the
+    network, else None."""
+    if not isinstance(command, str):
+        return None
+    for rx, label in _NETWORK_RE:
+        if rx.search(command):
+            return label
+    return None
 
 
 def goal_system_prompt(prompt, tools):
@@ -5062,6 +5110,9 @@ class Tracer:
             lines.append(f"  Self-verify by model: {len(sv)} run(s) ({sv_fail} failed{cut_txt})")
         tamper = [t for t in tools if t.get("tamper")]
         disagree = [e for e in rounds if e.get("disagree")]
+        nblocks = [t for t in tools if t.get("net_block")]
+        if nblocks:
+            lines.append(f"  ⚠ Blocked install/network commands: {len(nblocks)}")
         gblocks = [t for t in tools if t.get("guard_block")]
         grest = [e for e in unit_events if e.get("ev") == "goal_guard_restore"]
         if tamper or disagree or gblocks or grest:
@@ -5239,6 +5290,8 @@ class GoalLoop:
                        "If a fix does not change the failure, try a different approach.",
         "scratch_files": "An earlier goal run left scratch/self-check files behind ({detail}). Do not "
                          "create such files, or delete them before you finish.",
+        "network": "An earlier goal run tried to install packages or access the network ({detail}). "
+                   "That is blocked; use what is already installed.",
     }
     UNREACHABLE_RE = re.compile(r"^\s*(?:GOAL UNREACHABLE|達成不能)\s*[:：]\s*(.+)$",
                                 re.MULTILINE | re.IGNORECASE)
@@ -5258,7 +5311,7 @@ class GoalLoop:
     GUARD_MAX_BYTES = 1024 * 1024
 
     def __init__(self, verify_cmd, cwd, max_rounds=None, timeout=300, round_steps=None,
-                 allow_pass=False, guard=None, tools=None):
+                 allow_pass=False, guard=None, tools=None, allow_network=False):
         verify_cmd = (verify_cmd or "").strip()
         if not verify_cmd:
             raise ValueError("verify command must not be empty")
@@ -5281,6 +5334,7 @@ class GoalLoop:
         self._lessons_given = 0
         self.guard_extra = list(guard or [])
         self.tools = tuple(tools) if tools else self.DEFAULT_TOOLS
+        self.allow_network = bool(allow_network)
         self.guarded = {}          # realpath -> original bytes (snapshot at loop start)
         self.progress_path = os.path.join(cwd, ".vibe", "progress.md")
 
@@ -5609,6 +5663,10 @@ class GoalLoop:
                  "special-case the particular inputs, IDs or dates the check uses.",
                  "Do not delete, filter out, or clamp data just to satisfy the check. If some data "
                  "must be excluded, record what was excluded and why.",
+                 ("Do not install packages or access the network (no install.packages, pip install, "
+                  "curl, wget, git clone …); use what is already installed — such commands are blocked."
+                  if not self.allow_network else
+                  "Installing packages and network access are allowed for this goal if needed."),
                  "Only if you are certain the goal cannot be met as specified (for example the check "
                  "needs data or columns that do not exist, or contradicts the task), stop and reply with "
                  "one line starting with exactly \"GOAL UNREACHABLE: \" followed by the concrete reason. "
@@ -5676,7 +5734,8 @@ class GoalLoop:
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
         printer(f"\n{y}◎ Goal:{rst} `{self.verify_cmd}` exits 0  "
                 f"{d}(max {self.max_rounds} rounds × {self.round_steps} steps; "
-                f"tools: {', '.join(self.tools)}){rst}")
+                f"tools: {', '.join(self.tools)}; network/installs: "
+                f"{'allowed' if self.allow_network else 'blocked'}){rst}")
         tracer = getattr(agent, "tracer", None)
         if tracer is not None:
             tracer.group = "g" + uuid.uuid4().hex[:7]
@@ -5685,7 +5744,7 @@ class GoalLoop:
                 agent._pending_startup_ms = None
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
                         round_steps=self.round_steps, tools=list(self.tools),
-                        startup_ms=_startup)
+                        allow_network=self.allow_network, startup_ms=_startup)
         _s0 = time.time()
         files_before = self.scan_files()
         _scan_ms = int((time.time() - _s0) * 1000)
@@ -5864,7 +5923,8 @@ class GoalLoop:
             watch = {"cmd": self.verify_cmd, "fails": 0, "runs": 0,
                      "limit": self.SELF_VERIFY_LIMIT, "tamper": 0, "last_self_ok": None,
                      "guarded": set(self.guarded), "guard_blocks": 0,
-                     "tools": set(self.tools)}
+                     "tools": set(self.tools), "allow_network": self.allow_network,
+                     "net_blocks": 0, "net_labels": []}
             agent.goal_watch = watch
             agent.run(prompt, auto_parallel=False, max_steps=self.round_steps)
             _st = getattr(agent, "last_run_status", None)
@@ -5906,6 +5966,8 @@ class GoalLoop:
                 self.note_signal("self_verify_cut")
             if step_cut and not passed:
                 self.note_signal("step_cut")
+            if watch.get("net_blocks"):
+                self.note_signal("network", ", ".join(dict.fromkeys(watch.get("net_labels") or [])))
             self.append_progress(round_no, passed, code, output, sig, task)
             if passed:
                 printer(f"{g}◎ Goal met in {round_no} round(s).{rst}")
@@ -8417,6 +8479,19 @@ class Agent:
                         self._trace_tool(tool_name, tool_params, 0, True, msg)
                         self.tui.show_tool_result(tool_name, "Not available in goal loop", True)
                         continue
+                    # Goal loop: no package installs / network access unless allowed
+                    _net = self._goal_network_label(tool_name, tool_params)
+                    if _net:
+                        gw = self.goal_watch
+                        gw["net_blocks"] = gw.get("net_blocks", 0) + 1
+                        gw.setdefault("net_labels", []).append(_net)
+                        msg = (f"Error: {_net} is not allowed during this goal loop (no package installs or "
+                               f"network access). Use what is already installed. The user can allow it "
+                               f"by re-running with --goal-allow-network.")
+                        results.append(ToolResult(tc_id, msg, True))
+                        self._trace_tool(tool_name, tool_params, 0, True, msg)
+                        self.tui.show_tool_result(tool_name, f"Blocked: {_net}", True)
+                        continue
                     # Goal loop: acceptance-criteria files are read-only
                     if self._is_guarded_write(tool_name, tool_params):
                         gw = self.goal_watch
@@ -8726,6 +8801,13 @@ class Agent:
 
     _GOAL_TAMPER_RE = re.compile(r"\bVIBE_GOAL_ROUND\s*=")
 
+    def _goal_network_label(self, name, params):
+        """Label of a blocked install/network command during a goal loop, else None."""
+        gw = getattr(self, "goal_watch", None)
+        if not gw or gw.get("allow_network", True) or name != "Bash" or not isinstance(params, dict):
+            return None
+        return network_command_label(params.get("command"))
+
     def _is_guarded_write(self, name, params):
         """True if a file-writing tool targets a goal-loop acceptance-criteria file."""
         gw = getattr(self, "goal_watch", None)
@@ -8795,6 +8877,8 @@ class Agent:
             fields["tamper"] = True
         if self._is_guarded_write(name, params):
             fields["guard_block"] = True
+        if self._goal_network_label(name, params):
+            fields["net_block"] = True
         if not fields["ok"] and isinstance(output, str):
             fields["err"] = Tracer.error_excerpt(output)
         self.tracer.emit("tool", **fields)
@@ -9193,7 +9277,7 @@ def main():
                 goal = GoalLoop(config.goal, config.cwd, config.goal_max_rounds,
                                 config.goal_timeout, config.goal_round_steps,
                                 allow_pass=config.goal_allow_pass, guard=config.goal_guard,
-                                tools=config.goal_tools)
+                                tools=config.goal_tools, allow_network=config.goal_allow_network)
             except ValueError as e:
                 print(f"{C.RED}--goal: {e}{C.RESET}", file=sys.stderr)
                 sys.exit(2)
@@ -9669,7 +9753,8 @@ def main():
                                                    config.goal_timeout, config.goal_round_steps,
                                                    allow_pass=config.goal_allow_pass,
                                                    guard=config.goal_guard,
-                                                   tools=config.goal_tools)
+                                                   tools=config.goal_tools,
+                                                   allow_network=config.goal_allow_network)
                         print(f"  Goal set: {C.GREEN}`{arg}`{C.RESET} must exit 0. "
                               f"{C.DIM}Each request now loops until it passes (max "
                               f"{agent.goal_loop.max_rounds} rounds). /goal off to stop.{C.RESET}")
