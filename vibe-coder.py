@@ -5124,6 +5124,8 @@ class Tracer:
         ev = e.get("ev")
         if ev in ("llm", "tool", "compact", "sub_end"):
             return int(e.get("dur_ms") or 0)
+        if ev == "permission":
+            return int(e.get("wait_ms") or 0)
         if ev in ("goal_round", "goal_precheck"):
             return int(e.get("verify_ms") or 0)
         if ev == "goal_files":
@@ -5154,10 +5156,12 @@ class Tracer:
                     if e.get("ev") in ("goal_round", "goal_precheck")) / 1000
         comp_s = sum(int(e.get("dur_ms") or 0) for e in top if e.get("ev") == "compact") / 1000
         scan_s = sum(int(e.get("scan_ms") or 0) for e in top if e.get("ev") == "goal_files") / 1000
-        other = wall - (llm_s + tool_s + ver_s + comp_s + scan_s)
+        wait_s = sum(int(e.get("wait_ms") or 0) for e in top if e.get("ev") == "permission") / 1000
+        other = wall - (llm_s + tool_s + ver_s + comp_s + scan_s + wait_s)
         lines.append(f"  Wall time: {wall:.1f}s  (LLM {llm_s:.1f}s · tools {tool_s:.1f}s · verify {ver_s:.1f}s"
                      + (f" · compaction {comp_s:.1f}s" if comp_s else "")
                      + (f" · file scan {scan_s:.1f}s" if scan_s >= 0.1 else "")
+                     + (f" · waiting for you {wait_s:.1f}s" if wait_s else "")
                      + f" · other {max(other, 0):.1f}s)")
         # Gaps: idle time before each event's activity started
         gaps = []
@@ -8168,8 +8172,15 @@ class Agent:
                         if gw["fails"] >= gw["limit"]:
                             _self_verify_stop = True
                         continue
-                    # Then ask permission
-                    if not self.permissions.check(tool_name, tool_params, self.tui):
+                    # Then ask permission (time spent waiting for the user is traced
+                    # separately so it is not mistaken for unexplained latency)
+                    _pw0 = time.time()
+                    _granted = self.permissions.check(tool_name, tool_params, self.tui)
+                    _pwait = time.time() - _pw0
+                    if _pwait >= 0.2:
+                        self.tracer.emit("permission", name=tool_name, wait_ms=int(_pwait * 1000),
+                                         granted=bool(_granted))
+                    if not _granted:
                         results.append(ToolResult(tc_id, "Permission denied by user. Do not retry this operation.", True))
                         self.tui.show_tool_result(tool_name, "Permission denied", True)
                         continue

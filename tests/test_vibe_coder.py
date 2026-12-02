@@ -11316,3 +11316,20 @@ class TestShortenOldToolResults:
              "ctx": {"system": 1, "tools": 1, "user": 1, "assistant": 1, "tool_results": 1,
                      "n_tools": 6, "max_tool_result": 1, "trimmed": 15000}}
         assert "old tool results trimmed: 15.0k chars over 1 calls" in vc.Tracer.summarize([e])
+
+
+class TestPermissionWait:
+
+    def test_wait_shown_separately_and_removed_from_gaps(self):
+        def ev(sec, **kw):
+            kw.setdefault("run", "r")
+            return dict(ts=f"2026-12-02T10:00:{sec:06.3f}", **kw)
+        evs = [ev(0, ev="run_start"),
+               ev(5, ev="llm", step=1, dur_ms=5000),
+               ev(47, ev="permission", name="Write", wait_ms=41800, granted=True),
+               ev(47.1, ev="tool", name="Write", dur_ms=50),
+               ev(47.2, ev="run_end", status="done")]
+        out = "\n".join(vc.Tracer.time_lines(evs))
+        assert "waiting for you 41.8s" in out
+        other = float(re.search(r"other ([0-9.]+)s", out).group(1))
+        assert other < 1.0 and "largest gaps" not in out
