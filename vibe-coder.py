@@ -5108,6 +5108,9 @@ class Tracer:
         if gl is not None and (gl.get("given") or gl.get("recorded")):
             lines.append(f"  Lessons: {gl.get('given', 0)} given at start"
                          + (f"; recorded: {', '.join(gl.get('recorded') or [])}" if gl.get("recorded") else ""))
+        un = next((e for e in unit_events if e.get("ev") == "goal_unreachable"), None)
+        if un is not None:
+            lines.append(f"  ⚠ Declared unreachable in round {un.get('round')}: {un.get('reason', '')[:200]}")
         if pre is not None:
             lines.append(f"  pre-check: {'PASS (already passing before any change)' if pre.get('passed') else 'FAIL exit ' + str(pre.get('exit'))}")
         for rd in rounds:
@@ -5234,6 +5237,8 @@ class GoalLoop:
         "scratch_files": "An earlier goal run left scratch/self-check files behind ({detail}). Do not "
                          "create such files, or delete them before you finish.",
     }
+    UNREACHABLE_RE = re.compile(r"^\s*(?:GOAL UNREACHABLE|達成不能)\s*[:：]\s*(.+)$",
+                                re.MULTILINE | re.IGNORECASE)
     _LESSON_AUTO_RE = re.compile(r"^- \[auto:(\w+)\] \(seen (\d+)×, last ([0-9-]+)\) (.*)$")
 
     GUARD_NAME_RE = re.compile(r"(test|check|spec|verify)", re.IGNORECASE)
@@ -5578,6 +5583,19 @@ class GoalLoop:
         except OSError:
             pass
 
+    def _append_unreachable(self, round_no, reason):
+        try:
+            if os.path.islink(self.progress_path):
+                return
+            os.makedirs(os.path.dirname(self.progress_path), exist_ok=True)
+            one_line = re.sub(r"\s+", " ", reason)
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(self.progress_path, "a", encoding="utf-8") as f:
+                f.write(f"## {stamp} round {round_no} UNREACHABLE\n"
+                        f"- goal: `{self.verify_cmd}`\n- reason: {one_line}\n\n")
+        except OSError:
+            pass
+
     # ── Prompts ───────────────────────────────────────────────────────────────
     def build_initial_prompt(self, task, precheck=None):
         parts = [task.rstrip(), "",
@@ -5587,7 +5605,11 @@ class GoalLoop:
                  "Make a general solution: do not hard-code the values the check expects, and do not "
                  "special-case the particular inputs, IDs or dates the check uses.",
                  "Do not delete, filter out, or clamp data just to satisfy the check. If some data "
-                 "must be excluded, record what was excluded and why."]
+                 "must be excluded, record what was excluded and why.",
+                 "Only if you are certain the goal cannot be met as specified (for example the check "
+                 "needs data or columns that do not exist, or contradicts the task), stop and reply with "
+                 "one line starting with exactly \"GOAL UNREACHABLE: \" followed by the concrete reason. "
+                 "Do not use this to avoid work; the check is run anyway."]
         if precheck is not None:
             code, output = precheck
             parts += ["", f"[CURRENT STATUS] Before you start, `{self.verify_cmd}` exits with "
@@ -5646,7 +5668,8 @@ class GoalLoop:
     # ── Main loop ─────────────────────────────────────────────────────────────
     def run(self, agent, task, printer=print):
         """Run the goal loop. Returns dict(status=..., rounds=int).
-        status: 'passed' | 'max_rounds' | 'no_progress' | 'interrupted' | 'already_passing'"""
+        status: 'passed' | 'max_rounds' | 'no_progress' | 'interrupted' | 'already_passing'
+                | 'unreachable'"""
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
         printer(f"\n{y}◎ Goal:{rst} `{self.verify_cmd}` exits 0  "
                 f"{d}(max {self.max_rounds} rounds × {self.round_steps} steps; "
@@ -5736,6 +5759,14 @@ class GoalLoop:
             if tracer is not None:
                 tracer.group = None
 
+    def unreachable_reason(self, text):
+        """Reason from a 'GOAL UNREACHABLE: …' / '達成不能: …' line, or None."""
+        m = self.UNREACHABLE_RE.search(text or "")
+        if not m:
+            return None
+        reason = m.group(1).strip()
+        return reason[:500] if reason else None
+
     def _run_rounds(self, agent, task, prompt, printer, tracer):
         y, g, r, d, rst = C.YELLOW, C.GREEN, C.RED, C.DIM, C.RESET
         last_sig, same_count = None, 0
@@ -5795,6 +5826,17 @@ class GoalLoop:
             if passed:
                 printer(f"{g}◎ Goal met in {round_no} round(s).{rst}")
                 return _end("passed", round_no)
+            # The model declared the goal unreachable (only honoured when the check fails)
+            reason = self.unreachable_reason(getattr(agent, "last_response_text", ""))
+            if reason:
+                printer(f"{y}◎ The AI reports the goal is unreachable as specified:{rst}")
+                printer(f"    {reason}")
+                printer(f"{d}  The check still fails (exit {code}). Review the acceptance criteria and the "
+                        f"request, then adjust one of them or fix the inputs, and run again.{rst}")
+                self._append_unreachable(round_no, reason)
+                if tracer is not None:
+                    tracer.emit("goal_unreachable", round=round_no, reason=reason)
+                return _end("unreachable", round_no)
             if sig == last_sig:
                 same_count += 1
             else:
@@ -8567,6 +8609,13 @@ class Agent:
         self.tracer.emit("run_end", status=_end_status, steps=_steps, budget_used=_budget_used,
                          dur_ms=int((time.time() - _start_time) * 1000))
         self.last_run_status = _end_status
+        # Final assistant text of this run (GoalLoop reads it for an unreachable declaration)
+        _last_text = ""
+        for _m in reversed(self.session.messages):
+            if _m.get("role") == "assistant" and isinstance(_m.get("content"), str) and _m["content"].strip():
+                _last_text = _m["content"]
+                break
+        self.last_response_text = _last_text
 
         # Stop ESC monitor (scroll region stays active — managed by main loop)
         self._last_typeahead = _esc_monitor.get_typeahead()
@@ -9068,6 +9117,8 @@ def main():
             session.save()
             if result["status"] == "already_passing":
                 sys.exit(2)
+            if result["status"] == "unreachable":
+                sys.exit(3)
             if result["status"] != "passed":
                 sys.exit(1)
             return
