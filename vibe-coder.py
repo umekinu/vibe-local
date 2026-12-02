@@ -5108,6 +5108,9 @@ class Tracer:
         if gl is not None and (gl.get("given") or gl.get("recorded")):
             lines.append(f"  Lessons: {gl.get('given', 0)} given at start"
                          + (f"; recorded: {', '.join(gl.get('recorded') or [])}" if gl.get("recorded") else ""))
+        wk = next((e for e in unit_events if e.get("ev") == "goal_weak_check"), None)
+        if wk is not None:
+            lines.append(f"  ⚠ Weak check ({wk.get('kind')}): the goal did not verify the content")
         un = next((e for e in unit_events if e.get("ev") == "goal_unreachable"), None)
         if un is not None:
             lines.append(f"  ⚠ Declared unreachable in round {un.get('round')}: {un.get('reason', '')[:200]}")
@@ -5700,6 +5703,17 @@ class GoalLoop:
                 printer(f"{d}◎ Protected during this goal (acceptance criteria): {names}{rst}")
             if tracer is not None and guarded:
                 tracer.emit("goal_guard", files=[os.path.relpath(g, self.cwd) for g in guarded])
+            strength = self.check_strength()
+            if strength != "content":
+                why = {"exists": "only checks that files exist",
+                       "runs": "only checks that commands run and/or files exist",
+                       "trivial": "does not check anything"}[strength]
+                printer(f"{y}◎ Weak check: `{self.verify_cmd}` {why} — it cannot tell whether the "
+                        f"result is correct.{rst}")
+                printer(f"{d}  Add a check that looks at the content (e.g. a check_*.R / test_*.py that "
+                        f"tests columns, row counts, value ranges or known answers).{rst}")
+                if tracer is not None:
+                    tracer.emit("goal_weak_check", kind=strength)
             # Pre-check: a goal that already passes cannot tell whether the
             # requested change was made (the agent could do nothing and "pass").
             printer(f"{d}◎ Pre-check (before any change): {self.verify_cmd}{rst}")
@@ -5758,6 +5772,76 @@ class GoalLoop:
                 pass
             if tracer is not None:
                 tracer.group = None
+
+    # ── Weak-check warning ────────────────────────────────────────────────────
+    _TRIVIAL_CMDS = {"true", ":", "echo", "printf", "exit"}
+    _EXIST_CMDS = {"ls", "stat", "file", "cat", "head", "tail", "wc", "du"}
+    _CHECKER_CMDS = {"pytest", "py.test", "grep", "egrep", "fgrep", "rg", "diff", "cmp", "jq",
+                     "awk", "tox", "nox", "jest", "vitest", "mocha", "rspec", "phpunit", "ctest"}
+    _CHECKER_PAIRS = {("npm", "test"), ("yarn", "test"), ("pnpm", "test"), ("go", "test"),
+                      ("cargo", "test"), ("make", "test"), ("make", "check"), ("python", "-m"),
+                      ("python3", "-m")}
+    _TEST_EXISTENCE_FLAGS = {"-e", "-f", "-s", "-d", "-r", "-x", "-w", "-L"}
+
+    def check_strength(self):
+        """Classify the verify command: 'content' (some part checks content),
+        'runs' (only runs commands/scripts and/or checks files exist),
+        'exists' (only checks that files exist), or 'trivial'.
+        Heuristic: a part counts as a content check if it runs a test runner,
+        a comparison/search tool, a [ … ] comparison, or a script whose name
+        looks like a check (test/check/spec/verify)."""
+        try:
+            import shlex
+            lex = shlex.shlex(self.verify_cmd, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            tokens = list(lex)
+        except ValueError:
+            return "content"     # cannot parse — do not warn
+        segments, cur = [], []
+        for t in tokens:
+            if t in ("&&", "||", ";", "|", "(", ")", "&", ";;"):
+                if cur:
+                    segments.append(cur)
+                cur = []
+            elif t in ("{", "}"):
+                continue
+            else:
+                cur.append(t)
+        if cur:
+            segments.append(cur)
+        kinds = set()
+        for seg in segments:
+            while seg and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[0]):   # VAR=value prefix
+                seg = seg[1:]
+            if not seg:
+                continue
+            cmd = os.path.basename(seg[0])
+            args = seg[1:]
+            if cmd in self._TRIVIAL_CMDS:
+                kinds.add("trivial")
+            elif cmd in ("test", "["):
+                ops = [a for a in args if a.startswith("-") or a in ("=", "==", "!=", "<", ">")]
+                if ops and all(o in self._TEST_EXISTENCE_FLAGS for o in ops):
+                    kinds.add("exists")
+                else:
+                    kinds.add("content")       # comparisons (-eq, =, -ge, …)
+            elif cmd in self._EXIST_CMDS:
+                kinds.add("exists")
+            elif cmd in self._CHECKER_CMDS or (args and (cmd, args[0]) in self._CHECKER_PAIRS):
+                kinds.add("content")
+            elif cmd in ("R",) and args[:2] == ["CMD", "check"]:
+                kinds.add("content")
+            elif any(self.GUARD_NAME_RE.search(os.path.basename(a)) for a in seg):
+                kinds.add("content")           # e.g. Rscript check_x.R, python3 test_x.py
+            else:
+                kinds.add("runs")
+        if "content" in kinds or not kinds:
+            return "content"
+        if "runs" in kinds:
+            return "runs"
+        if "exists" in kinds:
+            return "exists"
+        return "trivial"
 
     def unreachable_reason(self, text):
         """Reason from a 'GOAL UNREACHABLE: …' / '達成不能: …' line, or None."""

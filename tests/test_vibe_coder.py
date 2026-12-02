@@ -10876,8 +10876,8 @@ class TestGoalPrecheck:
         assert res == {"status": "already_passing", "rounds": 0}
         assert agent.prompts == []
         ev = vc.Tracer.load(agent.tracer.path)
-        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end", "goal_files",
-                                         "goal_lessons"]
+        assert [e["ev"] for e in ev] == ["goal_start", "goal_weak_check", "goal_precheck", "goal_end",
+                                         "goal_files", "goal_lessons"]
         assert ev[1]["passed"] is True and ev[2]["status"] == "already_passing"
         assert "pre-check: PASS (already passing" in vc.Tracer.summarize(ev)
 
@@ -11463,3 +11463,50 @@ class TestGoalUnreachable:
         agent = _FakeAgent(on_run)
         res = vc.GoalLoop('echo "x$RANDOM"; exit 1', str(tmp_path), max_rounds=2).run(agent, "t", printer=_quiet)
         assert res["status"] == "max_rounds" and len(agent.prompts) == 2
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: weak-check warning
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestWeakCheck:
+
+    @pytest.mark.parametrize("cmd,kind", [
+        ("Rscript new_summary.R && test -s out/summary.csv && test -s out/plot.png", "runs"),
+        ("python3 script.py", "runs"),
+        ("test -f done.txt", "exists"),
+        ("ls out/ && cat out/a.csv", "exists"),
+        ("true", "trivial"),
+        ('echo "x"; exit 1', "trivial"),
+        ("Rscript new.R && Rscript check_new.R", "content"),
+        ("pytest -q", "content"),
+        ("python3 -m pytest -x", "content"),
+        ("python3 test_calc.py", "content"),
+        ("npm test", "content"),
+        ("VAR=1 make test", "content"),
+        ("grep -q OK out/log.txt", "content"),
+        ('[ "$(wc -l < out.csv)" -ge 10 ]', "content"),
+        ("sh verify.sh", "content"),
+        ("R CMD check pkg", "content"),
+    ])
+    def test_classification(self, tmp_path, cmd, kind):
+        assert vc.GoalLoop(cmd, str(tmp_path)).check_strength() == kind
+
+    def test_unparseable_command_not_flagged(self, tmp_path):
+        assert vc.GoalLoop('echo "unterminated', str(tmp_path)).check_strength() == "content"
+
+    def test_warning_printed_and_traced(self, tmp_path):
+        agent = _FakeAgent()
+        agent.tracer = vc.Tracer(str(tmp_path))
+        lines = []
+        vc.GoalLoop("test -f done.txt", str(tmp_path), max_rounds=1).run(agent, "t", printer=lines.append)
+        text = "\n".join(map(str, lines))
+        assert "Weak check" in text and "only checks that files exist" in text
+        ev = vc.Tracer.load(agent.tracer.path)
+        assert [e["kind"] for e in ev if e["ev"] == "goal_weak_check"] == ["exists"]
+        assert "⚠ Weak check (exists)" in vc.Tracer.summarize(vc.Tracer.last_units(ev)[0])
+
+    def test_no_warning_for_content_check(self, tmp_path):
+        lines = []
+        vc.GoalLoop("pytest -q", str(tmp_path), max_rounds=1).run(_FakeAgent(), "t", printer=lines.append)
+        assert "Weak check" not in "\n".join(map(str, lines))
