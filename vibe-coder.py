@@ -57,6 +57,9 @@ try:
 except ImportError:
     HAS_TERMIOS = False
 
+# Process start time (for the startup span in the trace)
+_PROCESS_START = time.time()
+
 # Thread-safe stdout lock
 _print_lock = threading.Lock()
 from pathlib import Path
@@ -4784,6 +4787,35 @@ class AutoTestRunner:
 
 _CTX_PARTS = ("system", "tools", "user", "assistant", "tool_results")
 
+# Goal loops: tool results older than the last KEEP are shortened in the copy of
+# the history sent to the model (the stored history is not changed).
+TOOL_RESULT_KEEP_LAST = 3
+TOOL_RESULT_HEAD = 600
+TOOL_RESULT_TAIL = 400
+
+
+def shorten_old_tool_results(messages, keep_last=TOOL_RESULT_KEEP_LAST,
+                             head=TOOL_RESULT_HEAD, tail=TOOL_RESULT_TAIL):
+    """Return (messages_copy, trimmed_chars). Tool results other than the last
+    `keep_last` are cut to their first `head` and last `tail` characters.
+    Real traces showed tool results (e.g. a full 8.8k-char file read) at ~42%
+    of every later call, re-sent on each step."""
+    tool_idx = [i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), str)]
+    old = set(tool_idx[:-keep_last] if keep_last > 0 else tool_idx)
+    out, trimmed = [], 0
+    for i, m in enumerate(messages):
+        if i in old:
+            c = m["content"]
+            if len(c) > head + tail + 100:
+                omitted = len(c) - head - tail
+                note = (f"\n…[{omitted} chars of this earlier tool result omitted to save context; "
+                        f"run the tool again if you need them]…\n")
+                m = dict(m, content=c[:head] + note + c[-tail:])
+                trimmed += len(c) - len(m["content"])
+        out.append(m)
+    return out, trimmed
+
 
 def context_breakdown(messages, tools=None):
     """Size (in characters) of what one LLM call reads, split by component.
@@ -4965,9 +4997,12 @@ class Tracer:
         shares = " · ".join(f"{labels[key]} {sums[key] * 100 / grand:.0f}%" for key in _CTX_PARTS)
         first, last = total(calls[0]["ctx"]), total(calls[-1]["ctx"])
         biggest = max(int(e["ctx"].get("max_tool_result") or 0) for e in calls)
+        trimmed = sum(int(e["ctx"].get("trimmed") or 0) for e in calls)
         lines = [f"  Context per call (main agent, chars): avg {k(avg)}  ({shares})",
                  f"    first call {k(first)} → last call {k(last)}; "
                  f"{calls[-1]['ctx'].get('n_tools', '?')} tool schemas; largest tool result {k(biggest)}"]
+        if trimmed:
+            lines.append(f"    old tool results trimmed: {k(trimmed)} chars over {len(calls)} calls")
         ptok = sum(int(e.get("prompt_tokens") or 0) for e in calls)
         if ptok:
             lines.append(f"    ≈ {grand / ptok:.1f} chars per prompt token")
@@ -5080,13 +5115,70 @@ class Tracer:
                 _bu_txt = (f" (+{_bu - r.get('steps', 0)} sub-agent turn(s))"
                            if isinstance(_bu, int) and _bu > (r.get("steps") or 0) else "")
                 lines.append(f"  run {r.get('run')}: {r.get('status')} after {r.get('steps')} step(s){_bu_txt}")
-        try:
-            t0 = datetime.fromisoformat(first["ts"])
-            t1 = datetime.fromisoformat(last["ts"])
-            lines.append(f"  Wall time: {(t1 - t0).total_seconds():.1f}s")
-        except (KeyError, ValueError, TypeError):
-            pass
+        lines.extend(Tracer.time_lines(unit_events))
         return "\n".join(lines)
+
+    # Activity duration of an event (the event is emitted when the activity ends)
+    @staticmethod
+    def _activity_ms(e):
+        ev = e.get("ev")
+        if ev in ("llm", "tool", "compact", "sub_end"):
+            return int(e.get("dur_ms") or 0)
+        if ev in ("goal_round", "goal_precheck"):
+            return int(e.get("verify_ms") or 0)
+        if ev == "goal_files":
+            return int(e.get("scan_ms") or 0)
+        return 0
+
+    @staticmethod
+    def time_lines(unit_events):
+        """Wall time split into LLM / tools / verification / compaction / other,
+        the startup span, and the largest unaccounted gaps (where they occur)."""
+        evs = [e for e in unit_events if e.get("ts")]
+        lines = []
+        try:
+            stamps = [datetime.fromisoformat(e["ts"]) for e in evs]
+        except (ValueError, TypeError):
+            return lines
+        if not stamps:
+            return lines
+        wall = (stamps[-1] - stamps[0]).total_seconds()
+        start = next((e for e in evs if e.get("ev") in ("goal_start", "run_start")), None)
+        startup = (start or {}).get("startup_ms")
+        if startup is not None:
+            lines.append(f"  Startup (process start → first work): {startup / 1000:.1f}s")
+        top = [e for e in evs if not e.get("sub")]   # sub-agent time is inside its SubAgent tool call
+        llm_s = sum(int(e.get("dur_ms") or 0) for e in top if e.get("ev") == "llm") / 1000
+        tool_s = sum(int(e.get("dur_ms") or 0) for e in top if e.get("ev") == "tool") / 1000
+        ver_s = sum(int(e.get("verify_ms") or 0) for e in top
+                    if e.get("ev") in ("goal_round", "goal_precheck")) / 1000
+        comp_s = sum(int(e.get("dur_ms") or 0) for e in top if e.get("ev") == "compact") / 1000
+        scan_s = sum(int(e.get("scan_ms") or 0) for e in top if e.get("ev") == "goal_files") / 1000
+        other = wall - (llm_s + tool_s + ver_s + comp_s + scan_s)
+        lines.append(f"  Wall time: {wall:.1f}s  (LLM {llm_s:.1f}s · tools {tool_s:.1f}s · verify {ver_s:.1f}s"
+                     + (f" · compaction {comp_s:.1f}s" if comp_s else "")
+                     + (f" · file scan {scan_s:.1f}s" if scan_s >= 0.1 else "")
+                     + f" · other {max(other, 0):.1f}s)")
+        # Gaps: idle time before each event's activity started
+        gaps = []
+        prev_ts = None
+        for e, ts in zip(evs, stamps):
+            if e.get("sub"):
+                continue
+            if prev_ts is not None:
+                gap = (ts - prev_ts).total_seconds() - Tracer._activity_ms(e) / 1000
+                if gap >= 1.0:
+                    what = e.get("ev")
+                    if what == "llm":
+                        what = f"llm step {e.get('step')}"
+                    elif what == "tool":
+                        what = f"tool {e.get('name')}"
+                    gaps.append((gap, what))
+            prev_ts = ts
+        if gaps and other >= 1.0:
+            gaps.sort(reverse=True)
+            lines.append("    largest gaps: " + ", ".join(f"{g:.1f}s before {w}" for g, w in gaps[:3]))
+        return lines
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -5440,9 +5532,15 @@ class GoalLoop:
         tracer = getattr(agent, "tracer", None)
         if tracer is not None:
             tracer.group = "g" + uuid.uuid4().hex[:7]
+            _startup = getattr(agent, "_pending_startup_ms", None)
+            if _startup is not None:
+                agent._pending_startup_ms = None
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
-                        round_steps=self.round_steps, tools=list(self.tools))
+                        round_steps=self.round_steps, tools=list(self.tools),
+                        startup_ms=_startup)
+        _s0 = time.time()
         files_before = self.scan_files()
+        _scan_ms = int((time.time() - _s0) * 1000)
         session = getattr(agent, "session", None)
         _orig_sys = getattr(session, "system_prompt", None) if session is not None else None
         if isinstance(_orig_sys, str):
@@ -5485,13 +5583,17 @@ class GoalLoop:
                 agent.goal_watch = None
             self.restore_guarded()  # never leave modified acceptance criteria behind
             try:
-                new, modified = self.file_changes(files_before, self.scan_files())
+                _s1 = time.time()
+                files_after = self.scan_files()
+                _scan_ms += int((time.time() - _s1) * 1000)
+                new, modified = self.file_changes(files_before, files_after)
                 self.report_file_changes(new, modified, printer)
                 if tracer is not None:
                     tracer.emit("goal_files",
                                 new=(new or [])[:self.REPORT_MAX_NAMES],
                                 modified=(modified or [])[:self.REPORT_MAX_NAMES],
-                                n_new=len(new or []), n_modified=len(modified or []))
+                                n_new=len(new or []), n_modified=len(modified or []),
+                                scan_ms=_scan_ms)
             except Exception:
                 pass  # reporting must never break the goal loop
             if tracer is not None:
@@ -7768,8 +7870,10 @@ class Agent:
         self.session.add_user_message(user_input)
         self._interrupted.clear()
         self.tracer.new_run()
+        _startup = getattr(self, "_pending_startup_ms", None)
+        self._pending_startup_ms = None
         self.tracer.emit("run_start", model=self.config.model, input_chars=len(user_input),
-                         plan_mode=self._plan_mode)
+                         plan_mode=self._plan_mode, startup_ms=_startup)
         _end_status = "unknown"
         _steps = 0
         _self_verify_stop = False
@@ -7841,8 +7945,17 @@ class Agent:
                 _steps = iteration + 1
                 with self._step_lock:
                     self._steps_used += 1
+                _msgs = self.session.get_messages()
+                _trimmed = 0
+                if getattr(self, "goal_watch", None):
+                    try:
+                        _msgs, _trimmed = shorten_old_tool_results(_msgs)
+                    except Exception:
+                        _msgs, _trimmed = self.session.get_messages(), 0
                 try:
-                    _ctx = context_breakdown(self.session.get_messages(), tools)
+                    _ctx = context_breakdown(_msgs, tools)
+                    if _ctx is not None and _trimmed:
+                        _ctx["trimmed"] = _trimmed
                 except Exception:
                     _ctx = None
                 _llm_t0 = time.time()
@@ -7850,7 +7963,7 @@ class Agent:
                     try:
                         response = self.client.chat(
                             model=self.config.model,
-                            messages=self.session.get_messages(),
+                            messages=_msgs,
                             tools=tools if tools else None,
                             stream=True,  # always try streaming (text + tool calls)
                         )
@@ -8212,8 +8325,13 @@ class Agent:
 
                 # 7. Context compaction check
                 before_tokens = self.session.get_token_estimate()
+                _c0 = time.time()
                 self.session.compact_if_needed()
+                _cdur = time.time() - _c0
                 after_tokens = self.session.get_token_estimate()
+                if _cdur >= 0.05 or after_tokens < before_tokens:
+                    self.tracer.emit("compact", dur_ms=int(_cdur * 1000),
+                                     before_tokens=before_tokens, after_tokens=after_tokens)
                 if after_tokens < before_tokens * 0.9:  # significant compaction happened
                     pct = min(int((after_tokens / self.config.context_window) * 100), 100)
                     _p(f"\n  {_ansi(chr(27)+'[38;5;226m')}⚡ Auto-compacted: {before_tokens}→{after_tokens} tokens ({pct}% used){C.RESET}")
@@ -8777,6 +8895,9 @@ def main():
 
     # One-shot mode
     if config.prompt:
+        # Time from process start to the first agent work (config, Ollama checks,
+        # MCP servers, skills, session) — recorded with the first run / goal
+        agent._pending_startup_ms = int((time.time() - _PROCESS_START) * 1000)
         if config.goal:
             try:
                 goal = GoalLoop(config.goal, config.cwd, config.goal_max_rounds,
