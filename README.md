@@ -487,7 +487,8 @@ Ollama の `/api/chat` に直結してツール実行ループを回します。
   - **インストールと通信の防止**: ゴールループ中は、パッケージの導入（`install.packages`、`pip install`、`npm install`、
     `brew install`、`conda install` 等）と外部への通信（`curl`、`wget`、`git clone/pull`、`ssh`、`download.file`、
     URL からの直接読み込み等）を含む Bash コマンドを実行せずに止め、教訓にも記録する。必要なときだけ
-    `--goal-allow-network` で許可する。ダウンロード処理をファイルに書いてから実行する形は検出できない。
+    `--goal-allow-network` で許可する。AI が Write / Edit で書き込むスクリプトの中身（コメント行を除く）も
+    同じように調べ、`download.file`・`system("curl …")`・`subprocess` からの呼び出しなどを含む書き込みを止める。
   - **弱い検証への警告**: 検証コマンドが「ファイルがあるか」（`test -s` 等）や「エラーなく動くか」しか確かめて
     いないとき（`check_*`・`test_*` のスクリプト、`pytest`、`grep -q`、`diff`、`[ … -ge … ]` などの比較を含まない
     とき）、開始時に警告する。止めはしない。

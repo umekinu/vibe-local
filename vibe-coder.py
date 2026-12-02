@@ -1336,6 +1336,29 @@ def network_command_label(command):
     return None
 
 
+# Commands started from program code (R system(), Python os.system/subprocess, …)
+_NETWORK_CODE_RE = re.compile(
+    r"\b(?:system2?|shell|os\.system|os\.popen|subprocess\.\w+|Popen|exec|spawn|execSync)\s*\("
+    r"[^)\n]*?[\"'\[]\s*(?:sudo\s+)?(?:curl|wget|ssh|scp|rsync|pip3?|conda|npm|brew|apt-get|git)\b")
+
+
+def network_code_label(text):
+    """Return a label if file content (a script being written) would install
+    packages or use the network, else None. Comment-only lines are skipped."""
+    if not isinstance(text, str) or not text:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", "--", "%")):
+            continue
+        label = network_command_label(stripped)
+        if label:
+            return label
+        if _NETWORK_CODE_RE.search(stripped):
+            return "command started from code"
+    return None
+
+
 def goal_system_prompt(prompt, tools):
     """Compact system prompt for goal loops.
 
@@ -8486,8 +8509,8 @@ class Agent:
                         gw["net_blocks"] = gw.get("net_blocks", 0) + 1
                         gw.setdefault("net_labels", []).append(_net)
                         msg = (f"Error: {_net} is not allowed during this goal loop (no package installs or "
-                               f"network access). Use what is already installed. The user can allow it "
-                               f"by re-running with --goal-allow-network.")
+                               f"network access, also not inside scripts you write). Use what is already "
+                               f"installed. The user can allow it by re-running with --goal-allow-network.")
                         results.append(ToolResult(tc_id, msg, True))
                         self._trace_tool(tool_name, tool_params, 0, True, msg)
                         self.tui.show_tool_result(tool_name, f"Blocked: {_net}", True)
@@ -8802,11 +8825,20 @@ class Agent:
     _GOAL_TAMPER_RE = re.compile(r"\bVIBE_GOAL_ROUND\s*=")
 
     def _goal_network_label(self, name, params):
-        """Label of a blocked install/network command during a goal loop, else None."""
+        """Label of a blocked install/network action during a goal loop, else None.
+        Bash commands are checked directly; for Write/Edit/NotebookEdit the content
+        being written is checked, so a download cannot be smuggled in via a script."""
         gw = getattr(self, "goal_watch", None)
-        if not gw or gw.get("allow_network", True) or name != "Bash" or not isinstance(params, dict):
+        if not gw or gw.get("allow_network", True) or not isinstance(params, dict):
             return None
-        return network_command_label(params.get("command"))
+        if name == "Bash":
+            return network_command_label(params.get("command"))
+        if name in ("Write", "Edit", "NotebookEdit"):
+            text = params.get("content") if name == "Write" else (
+                params.get("new_string") if name == "Edit" else params.get("new_source"))
+            label = network_code_label(text)
+            return f"{label} (in file content)" if label else None
+        return None
 
     def _is_guarded_write(self, name, params):
         """True if a file-writing tool targets a goal-loop acceptance-criteria file."""

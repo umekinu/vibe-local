@@ -57,7 +57,7 @@ NEW: vibe-local.sh → vibe-coder.py (OSS) → Ollama direct
 | 7 | Project lessons (`.vibe/lessons.md`): failure patterns recorded per project + hand-written lessons, injected into later goal runs | DONE |
 | 7 | Model can declare a goal unreachable (`GOAL UNREACHABLE: <reason>`; honoured only if the check fails; exit 3) | DONE |
 | 8 | Warn when the verify command is weak (only runs commands / checks file existence) | DONE |
-| 8 | Block package installs / network commands during goal loops (`--goal-allow-network` to allow) | DONE |
+| 8 | Block package installs / network commands during goal loops (`--goal-allow-network` to allow), including in scripts written via Write/Edit | DONE |
 | 8 | Repeat-run measurement (same task N times) to average out run-to-run variance in traces | TODO |
 | 8 | Goal loop for the default OpenCode engine (plugin) | TODO |
 
