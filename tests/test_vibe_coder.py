@@ -10878,7 +10878,7 @@ class TestGoalPrecheck:
         ev = vc.Tracer.load(agent.tracer.path)
         assert [e["ev"] for e in ev] == ["goal_start", "goal_weak_check", "goal_precheck", "goal_end",
                                          "goal_files", "goal_lessons"]
-        assert ev[1]["passed"] is True and ev[2]["status"] == "already_passing"
+        assert ev[2]["passed"] is True and ev[3]["status"] == "already_passing"
         assert "pre-check: PASS (already passing" in vc.Tracer.summarize(ev)
 
     def test_allow_pass_runs_anyway_without_status_block(self, tmp_path):
