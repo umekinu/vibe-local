@@ -10541,7 +10541,7 @@ class TestTracer:
         vc.GoalLoop(f"test -f {flag}", str(tmp_path)).run(agent, "t", printer=_quiet)
         ev = vc.Tracer.load(agent.tracer.path)
         kinds = [e["ev"] for e in ev]
-        assert kinds[0] == "goal_start" and kinds[-2:] == ["goal_end", "goal_files"]
+        assert kinds[0] == "goal_start" and kinds[-3:] == ["goal_end", "goal_files", "goal_lessons"]
         assert [e["passed"] for e in ev if e["ev"] == "goal_round"] == [False, True]
         assert len({e.get("group") for e in ev}) == 1  # all in one group
         assert agent.tracer.group is None  # reset after loop
@@ -10876,7 +10876,8 @@ class TestGoalPrecheck:
         assert res == {"status": "already_passing", "rounds": 0}
         assert agent.prompts == []
         ev = vc.Tracer.load(agent.tracer.path)
-        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end", "goal_files"]
+        assert [e["ev"] for e in ev] == ["goal_start", "goal_precheck", "goal_end", "goal_files",
+                                         "goal_lessons"]
         assert ev[1]["passed"] is True and ev[2]["status"] == "already_passing"
         assert "pre-check: PASS (already passing" in vc.Tracer.summarize(ev)
 
@@ -11333,3 +11334,79 @@ class TestPermissionWait:
         assert "waiting for you 41.8s" in out
         other = float(re.search(r"other ([0-9.]+)s", out).group(1))
         assert other < 1.0 and "largest gaps" not in out
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: project lessons (.vibe/lessons.md)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalLessons:
+
+    def test_record_creates_file_and_counts_repeats(self, tmp_path):
+        gl = vc.GoalLoop("x", str(tmp_path))
+        gl.note_signal("tamper_env")
+        gl.note_signal("scratch_files", "test_script.R")
+        assert sorted(gl.record_lessons()) == ["scratch_files", "tamper_env"]
+        gl2 = vc.GoalLoop("x", str(tmp_path))
+        gl2.note_signal("tamper_env")
+        gl2.record_lessons()
+        manual, auto = gl2.load_lessons()
+        assert manual == [] and auto["tamper_env"]["count"] == 2
+        assert auto["scratch_files"]["count"] == 1 and "test_script.R" in auto["scratch_files"]["text"]
+        text = (tmp_path / ".vibe" / "lessons.md").read_text()
+        assert text.startswith("# vibe-local lessons")
+
+    def test_manual_lines_kept_and_given_first(self, tmp_path):
+        (tmp_path / ".vibe").mkdir()
+        (tmp_path / ".vibe" / "lessons.md").write_text(
+            "# my notes\n- Never drop rows to satisfy range checks; log exclusions.\n")
+        gl = vc.GoalLoop("x", str(tmp_path))
+        gl.note_signal("disagree")
+        gl.record_lessons()
+        content = (tmp_path / ".vibe" / "lessons.md").read_text()
+        assert "# my notes" in content and "- Never drop rows" in content and "[auto:disagree]" in content
+        lines = gl.lessons_for_prompt()
+        assert lines[0].startswith("Never drop rows") and "(seen 1×)" in lines[1]
+        prompt = gl.build_initial_prompt("task")
+        assert "[LESSONS FROM EARLIER GOAL RUNS IN THIS PROJECT" in prompt and "- Never drop rows" in prompt
+
+    def test_unknown_signal_ignored_and_no_file_without_signals(self, tmp_path):
+        gl = vc.GoalLoop("x", str(tmp_path))
+        gl.note_signal("bogus")
+        assert gl.record_lessons() == []
+        assert not (tmp_path / ".vibe" / "lessons.md").exists()
+
+    def test_prompt_caps(self, tmp_path):
+        (tmp_path / ".vibe").mkdir()
+        (tmp_path / ".vibe" / "lessons.md").write_text("".join(f"- lesson {i} " + "x" * 300 + "\n"
+                                                              for i in range(30)))
+        lines = vc.GoalLoop("x", str(tmp_path)).lessons_for_prompt()
+        assert len(lines) <= vc.GoalLoop.LESSONS_MAX_LINES
+        assert sum(map(len, lines)) <= vc.GoalLoop.LESSONS_MAX_CHARS
+
+    def test_loop_records_guard_and_tamper_signals(self, tmp_path):
+        check = tmp_path / "check.sh"
+        check.write_text("exit 1\n")
+
+        def on_run(agent, n):
+            agent.goal_watch["tamper"] = 1
+            check.write_text("exit 0\n")
+        agent = _FakeAgent(on_run)
+        agent.tracer = vc.Tracer(str(tmp_path))
+        vc.GoalLoop("sh check.sh", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        _, auto = vc.GoalLoop("x", str(tmp_path)).load_lessons()
+        assert set(auto) >= {"tamper_env", "guard_edit"} and "check.sh" in auto["guard_edit"]["text"]
+        gl_ev = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_lessons"][0]
+        assert set(gl_ev["recorded"]) >= {"tamper_env", "guard_edit"}
+
+    def test_next_run_gets_lessons_in_first_prompt(self, tmp_path):
+        def on_run(agent, n):
+            (tmp_path / "debug_tmp.R").write_text("x")
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(_FakeAgent(on_run), "t", printer=_quiet)
+        agent = _FakeAgent()
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t2", printer=_quiet)
+        assert "left scratch/self-check files behind (debug_tmp.R)" in agent.prompts[0]
+
+    def test_lessons_file_protected_from_writes(self, tmp_path):
+        assert vc._is_protected_path(str(tmp_path / ".vibe" / "lessons.md"))
