@@ -1273,6 +1273,74 @@ def _get_vram_gb():
 # System Prompt
 # ════════════════════════════════════════════════════════════════════════════════
 
+# Rules in the base system prompt that do not apply during a goal loop
+# (chat/web/interactive-app guidance). Matched by line prefix.
+_GOAL_DROP_RULE_PREFIXES = (
+    "3. If you need clarification from the user",   # AskUserQuestion is not offered
+    "4b. Use tools ONLY when you need external",     # Q&A guidance
+    "8. Scripts using input()/stdin",                # interactive apps (+ a/b/c sub-lines)
+    "11. In Bash, ALWAYS quote URLs",                # web
+    "12. NEVER fabricate URLs",                      # web
+    "15. If the user says a simple greeting",        # chat
+)
+
+
+def goal_system_prompt(prompt, tools):
+    """Compact system prompt for goal loops.
+
+    Removes chat/web-oriented rules, the WRONG/RIGHT examples, and tool-usage
+    lines for tools that are not offered. Everything else (environment, OS
+    hints, SECURITY, project instructions, skills) is kept verbatim. Real
+    traces showed the system prompt was ~38% of every call once tool schemas
+    were trimmed."""
+    allowed = set(tools or ())
+    # Only touch the fixed base text: everything from the environment block on
+    # (OS hints, project instructions, skills) is kept verbatim.
+    marker = "\n# Environment\n"
+    cut = prompt.find(marker)
+    head, tail = (prompt[:cut], prompt[cut:]) if cut >= 0 else (prompt, "")
+    lines = head.split("\n")
+    out = []
+    i = 0
+    in_tools = False
+    drop_tool_block = False
+    while i < len(lines):
+        line = lines[i]
+        # 1) drop selected core rules (and their indented sub-lines)
+        if line.startswith(_GOAL_DROP_RULE_PREFIXES):
+            i += 1
+            while i < len(lines) and lines[i].startswith("   ") and lines[i].strip()[:2] in ("a.", "b.", "c."):
+                i += 1
+            continue
+        # 2) drop the WRONG/RIGHT example block (up to the tool section)
+        if line.startswith('WRONG: "') and not in_tools:
+            while i < len(lines) and not lines[i].startswith("Tool usage constraints:"):
+                i += 1
+            continue
+        # 3) keep only tool-usage lines for offered tools
+        if line.startswith("Tool usage constraints:"):
+            in_tools = True
+            out.append(line)
+            i += 1
+            continue
+        if in_tools:
+            if line.startswith("SECURITY:") or not line.strip():
+                in_tools = False
+                drop_tool_block = False
+            elif line.startswith("- "):
+                name = line[2:].split(":", 1)[0].strip()
+                drop_tool_block = name not in allowed
+                if drop_tool_block:
+                    i += 1
+                    continue
+            elif drop_tool_block and line.startswith("  "):
+                i += 1
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out) + tail
+
+
 def _build_system_prompt(config):
     """Build system prompt with environment info and OS-specific hints."""
     cwd = config.cwd
@@ -5375,6 +5443,13 @@ class GoalLoop:
             tracer.emit("goal_start", cmd=self.verify_cmd, max_rounds=self.max_rounds,
                         round_steps=self.round_steps, tools=list(self.tools))
         files_before = self.scan_files()
+        session = getattr(agent, "session", None)
+        _orig_sys = getattr(session, "system_prompt", None) if session is not None else None
+        if isinstance(_orig_sys, str):
+            session.system_prompt = goal_system_prompt(_orig_sys, self.tools)
+            if tracer is not None:
+                tracer.emit("goal_system_prompt", full_chars=len(_orig_sys),
+                            goal_chars=len(session.system_prompt))
         try:
             guarded = self.snapshot_guarded()
             if guarded:
@@ -5404,6 +5479,8 @@ class GoalLoop:
             prompt = self.build_initial_prompt(task, None if pre_ok else (pre_code, pre_out))
             return self._run_rounds(agent, task, prompt, printer, tracer)
         finally:
+            if isinstance(_orig_sys, str):
+                session.system_prompt = _orig_sys
             if hasattr(agent, "goal_watch"):
                 agent.goal_watch = None
             self.restore_guarded()  # never leave modified acceptance criteria behind
