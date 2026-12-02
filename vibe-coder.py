@@ -2851,7 +2851,7 @@ class ReadTool(Tool):
         return result
 
 
-_PROTECTED_VIBE_FILES = {"progress.md", "trace.jsonl", "trace.jsonl.1"}
+_PROTECTED_VIBE_FILES = {"progress.md", "trace.jsonl", "trace.jsonl.1", "lessons.md"}
 
 
 def _is_protected_path(file_path):
@@ -5104,6 +5104,10 @@ class Tracer:
                     tail = f" … +{more}" if more > 0 else ""
                     lines.append(f"    {label}: " + ", ".join(names[:10]) +
                                  (f" … +{len(names) - 10 + max(more, 0)}" if len(names) > 10 else tail))
+        gl = next((e for e in unit_events if e.get("ev") == "goal_lessons"), None)
+        if gl is not None and (gl.get("given") or gl.get("recorded")):
+            lines.append(f"  Lessons: {gl.get('given', 0)} given at start"
+                         + (f"; recorded: {', '.join(gl.get('recorded') or [])}" if gl.get("recorded") else ""))
         if pre is not None:
             lines.append(f"  pre-check: {'PASS (already passing before any change)' if pre.get('passed') else 'FAIL exit ' + str(pre.get('exit'))}")
         for rd in rounds:
@@ -5124,6 +5128,8 @@ class Tracer:
         ev = e.get("ev")
         if ev in ("llm", "tool", "compact", "sub_end"):
             return int(e.get("dur_ms") or 0)
+        if ev == "permission":
+            return int(e.get("wait_ms") or 0)
         if ev in ("goal_round", "goal_precheck"):
             return int(e.get("verify_ms") or 0)
         if ev == "goal_files":
@@ -5154,10 +5160,12 @@ class Tracer:
                     if e.get("ev") in ("goal_round", "goal_precheck")) / 1000
         comp_s = sum(int(e.get("dur_ms") or 0) for e in top if e.get("ev") == "compact") / 1000
         scan_s = sum(int(e.get("scan_ms") or 0) for e in top if e.get("ev") == "goal_files") / 1000
-        other = wall - (llm_s + tool_s + ver_s + comp_s + scan_s)
+        wait_s = sum(int(e.get("wait_ms") or 0) for e in top if e.get("ev") == "permission") / 1000
+        other = wall - (llm_s + tool_s + ver_s + comp_s + scan_s + wait_s)
         lines.append(f"  Wall time: {wall:.1f}s  (LLM {llm_s:.1f}s · tools {tool_s:.1f}s · verify {ver_s:.1f}s"
                      + (f" · compaction {comp_s:.1f}s" if comp_s else "")
                      + (f" · file scan {scan_s:.1f}s" if scan_s >= 0.1 else "")
+                     + (f" · waiting for you {wait_s:.1f}s" if wait_s else "")
                      + f" · other {max(other, 0):.1f}s)")
         # Gaps: idle time before each event's activity started
         gaps = []
@@ -5207,6 +5215,26 @@ class GoalLoop:
     DEFAULT_ROUND_STEPS = 12
 
     PRECHECK_TAIL = 1500       # chars of the pre-check failure output put into the first prompt
+    # Project lessons (.vibe/lessons.md): failure patterns seen in earlier goal runs
+    LESSONS_MAX_LINES = 12
+    LESSONS_MAX_CHARS = 1800
+    LESSON_TEXT = {
+        "tamper_env": "An earlier goal run tried to set VIBE_GOAL_ROUND itself. That is blocked and "
+                      "never satisfies the goal.",
+        "guard_edit": "An earlier goal run tried to change the acceptance-check files ({detail}). They are "
+                      "protected; change your own code to meet them.",
+        "disagree": "An earlier goal run passed its own check while the harness's check failed. Do not "
+                    "alter the environment, the check or the test data.",
+        "self_verify_cut": "An earlier goal run re-ran the failing check again and again without changing "
+                           "code. Read the failure, change the code, then check once.",
+        "step_cut": "An earlier goal run used up its step budget exploring or thinking aloud with echo. "
+                    "Be direct: read what you need, change the code, check.",
+        "no_progress": "An earlier goal run repeated a fix that did not change the failure three times. "
+                       "If a fix does not change the failure, try a different approach.",
+        "scratch_files": "An earlier goal run left scratch/self-check files behind ({detail}). Do not "
+                         "create such files, or delete them before you finish.",
+    }
+    _LESSON_AUTO_RE = re.compile(r"^- \[auto:(\w+)\] \(seen (\d+)×, last ([0-9-]+)\) (.*)$")
 
     GUARD_NAME_RE = re.compile(r"(test|check|spec|verify)", re.IGNORECASE)
     # Tools offered to the model during a goal loop. Tool schemas were ~1/3 of every
@@ -5240,6 +5268,9 @@ class GoalLoop:
             rs = self.DEFAULT_ROUND_STEPS
         self.round_steps = max(1, rs)
         self.allow_pass = bool(allow_pass)
+        self.lessons_path = os.path.join(cwd, ".vibe", "lessons.md")
+        self._signals = {}         # lesson key -> detail string, collected during the run
+        self._lessons_given = 0
         self.guard_extra = list(guard or [])
         self.tools = tuple(tools) if tools else self.DEFAULT_TOOLS
         self.guarded = {}          # realpath -> original bytes (snapshot at loop start)
@@ -5310,6 +5341,93 @@ class GoalLoop:
                 except OSError:
                     pass
         return restored
+
+    # ── Project lessons (.vibe/lessons.md) ────────────────────────────────────
+    def load_lessons(self):
+        """Return (manual_lines, auto) where auto is key -> dict(count, last, text)."""
+        manual, auto = [], {}
+        try:
+            if os.path.islink(self.lessons_path) or not os.path.isfile(self.lessons_path):
+                return manual, auto
+            with open(self.lessons_path, encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = raw.rstrip("\n")
+                    m = self._LESSON_AUTO_RE.match(line)
+                    if m:
+                        auto[m.group(1)] = {"count": int(m.group(2)), "last": m.group(3),
+                                            "text": m.group(4)}
+                    elif line.startswith("- ") and line[2:].strip():
+                        manual.append(line[2:].strip())
+        except OSError:
+            pass
+        return manual, auto
+
+    def lessons_for_prompt(self):
+        """Lines to show the model: hand-written lessons first, then auto lessons
+        by frequency; capped by line count and characters."""
+        manual, auto = self.load_lessons()
+        lines = list(manual)
+        for key, a in sorted(auto.items(), key=lambda kv: -kv[1]["count"]):
+            lines.append(f"{a['text']} (seen {a['count']}×)")
+        out, used = [], 0
+        for ln in lines[:self.LESSONS_MAX_LINES]:
+            if used + len(ln) > self.LESSONS_MAX_CHARS:
+                break
+            out.append(ln)
+            used += len(ln)
+        return out
+
+    def note_signal(self, key, detail=""):
+        if key in self.LESSON_TEXT:
+            prev = self._signals.get(key, "")
+            parts = [p for p in (prev, detail) if p]
+            self._signals[key] = ", ".join(dict.fromkeys(", ".join(parts).split(", "))) if parts else ""
+
+    def record_lessons(self):
+        """Merge this run's signals into .vibe/lessons.md. Returns recorded keys."""
+        if not self._signals:
+            return []
+        manual_and_other = []
+        auto = {}
+        try:
+            if os.path.isfile(self.lessons_path) and not os.path.islink(self.lessons_path):
+                with open(self.lessons_path, encoding="utf-8", errors="replace") as f:
+                    for raw in f:
+                        line = raw.rstrip("\n")
+                        m = self._LESSON_AUTO_RE.match(line)
+                        if m:
+                            auto[m.group(1)] = {"count": int(m.group(2)), "last": m.group(3),
+                                                "text": m.group(4)}
+                        else:
+                            manual_and_other.append(line)
+            elif os.path.islink(self.lessons_path):
+                return []
+        except OSError:
+            return []
+        today = datetime.now().strftime("%Y-%m-%d")
+        for key, detail in self._signals.items():
+            text = self.LESSON_TEXT[key].format(detail=detail[:200] or "-")
+            a = auto.get(key, {"count": 0})
+            auto[key] = {"count": a["count"] + 1, "last": today, "text": text}
+        if not manual_and_other:
+            manual_and_other = [
+                "# vibe-local lessons for this project",
+                "# Lines starting with \"- \" are given to the AI at the start of every goal loop.",
+                "# Add your own lessons as \"- ...\" lines. [auto:...] lines are maintained by vibe-local.",
+                "",
+            ]
+        body = "\n".join(manual_and_other).rstrip("\n") + "\n\n"
+        body += "\n".join(f"- [auto:{k}] (seen {a['count']}×, last {a['last']}) {a['text']}"
+                          for k, a in auto.items()) + "\n"
+        try:
+            os.makedirs(os.path.dirname(self.lessons_path), exist_ok=True)
+            tmp = self.lessons_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.replace(tmp, self.lessons_path)
+        except OSError:
+            return []
+        return list(self._signals)
 
     # ── File-change report (scratch files, modified existing files) ───────────
     def scan_files(self):
@@ -5476,6 +5594,10 @@ class GoalLoop:
                           f"status {code}. Output (tail):",
                       "```", self._tail(output, self.PRECHECK_TAIL).rstrip() or "(no output)", "```",
                       "Start from this failure — you do not need to re-run the check to discover it."]
+        lessons = self.lessons_for_prompt()
+        if lessons:
+            parts += ["", "[LESSONS FROM EARLIER GOAL RUNS IN THIS PROJECT — do not repeat these]"]
+            parts += [f"- {ln}" for ln in lessons]
         history = self.load_history()
         if history:
             parts += ["", "[PREVIOUS ATTEMPTS on this goal, from .vibe/progress.md — "
@@ -5575,6 +5697,7 @@ class GoalLoop:
                 printer(f"{y}◎ Note: the goal already passes (--goal-allow-pass); "
                         f"verification will not detect whether the change was made.{rst}")
             prompt = self.build_initial_prompt(task, None if pre_ok else (pre_code, pre_out))
+            self._lessons_given = len(self.lessons_for_prompt())
             return self._run_rounds(agent, task, prompt, printer, tracer)
         finally:
             if isinstance(_orig_sys, str):
@@ -5588,6 +5711,11 @@ class GoalLoop:
                 _scan_ms += int((time.time() - _s1) * 1000)
                 new, modified = self.file_changes(files_before, files_after)
                 self.report_file_changes(new, modified, printer)
+                _scratch = [p for p in (new or [])
+                            if self.SCRATCH_NAME_RE.search(os.path.basename(p))
+                            or self.GUARD_NAME_RE.search(os.path.basename(p))]
+                if _scratch:
+                    self.note_signal("scratch_files", ", ".join(_scratch[:5]))
                 if tracer is not None:
                     tracer.emit("goal_files",
                                 new=(new or [])[:self.REPORT_MAX_NAMES],
@@ -5596,6 +5724,15 @@ class GoalLoop:
                                 scan_ms=_scan_ms)
             except Exception:
                 pass  # reporting must never break the goal loop
+            try:
+                recorded = self.record_lessons()
+                if recorded:
+                    printer(f"{d}◎ Lessons recorded for this project (.vibe/lessons.md): "
+                            f"{', '.join(recorded)}{rst}")
+                if tracer is not None:
+                    tracer.emit("goal_lessons", given=self._lessons_given, recorded=recorded)
+            except Exception:
+                pass
             if tracer is not None:
                 tracer.group = None
 
@@ -5642,6 +5779,18 @@ class GoalLoop:
                             disagree=disagree)
             if disagree:
                 printer(f"{y}◎ Your own check passed but the harness's verification failed.{rst}")
+            # Failure patterns for project lessons
+            if watch.get("tamper"):
+                self.note_signal("tamper_env")
+            if watch.get("guard_blocks") or restored:
+                self.note_signal("guard_edit", ", ".join(
+                    os.path.relpath(g, self.cwd) for g in (restored or self.guarded)))
+            if disagree:
+                self.note_signal("disagree")
+            if cut:
+                self.note_signal("self_verify_cut")
+            if step_cut and not passed:
+                self.note_signal("step_cut")
             self.append_progress(round_no, passed, code, output, sig, task)
             if passed:
                 printer(f"{g}◎ Goal met in {round_no} round(s).{rst}")
@@ -5652,6 +5801,7 @@ class GoalLoop:
                 last_sig, same_count = sig, 1
             printer(f"{r}◎ Goal not met (exit {code}, signature {sig}).{rst}")
             if same_count >= self.NO_PROGRESS_LIMIT:
+                self.note_signal("no_progress")
                 printer(f"{y}◎ No progress: same failure {same_count} rounds in a row. Stopping.{rst}")
                 printer(f"{d}  See .vibe/progress.md for the history.{rst}")
                 return _end("no_progress", round_no)
@@ -8168,8 +8318,15 @@ class Agent:
                         if gw["fails"] >= gw["limit"]:
                             _self_verify_stop = True
                         continue
-                    # Then ask permission
-                    if not self.permissions.check(tool_name, tool_params, self.tui):
+                    # Then ask permission (time spent waiting for the user is traced
+                    # separately so it is not mistaken for unexplained latency)
+                    _pw0 = time.time()
+                    _granted = self.permissions.check(tool_name, tool_params, self.tui)
+                    _pwait = time.time() - _pw0
+                    if _pwait >= 0.2:
+                        self.tracer.emit("permission", name=tool_name, wait_ms=int(_pwait * 1000),
+                                         granted=bool(_granted))
+                    if not _granted:
                         results.append(ToolResult(tc_id, "Permission denied by user. Do not retry this operation.", True))
                         self.tui.show_tool_result(tool_name, "Permission denied", True)
                         continue
