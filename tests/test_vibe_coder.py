@@ -11269,3 +11269,50 @@ class TestTraceTiming:
         vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
         gf = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_files"][0]
         assert "scan_ms" in gf
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: shortening old tool results in the copy sent to the model
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestShortenOldToolResults:
+
+    def _msgs(self, sizes):
+        msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+        for i, n in enumerate(sizes):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": str(i)}]})
+            msgs.append({"role": "tool", "tool_call_id": str(i), "content": "H" * 600 + "M" * (n - 1000) + "T" * 400})
+        return msgs
+
+    def test_keeps_last_three_and_trims_older_large_ones(self):
+        msgs = self._msgs([9000, 9000, 9000, 9000, 9000])
+        out, trimmed = vc.shorten_old_tool_results(msgs)
+        tools = [m for m in out if m["role"] == "tool"]
+        assert [len(t["content"]) for t in tools[2:]] == [9000, 9000, 9000]
+        for t in tools[:2]:
+            assert t["content"].startswith("H" * 600) and t["content"].endswith("T" * 400)
+            assert "omitted to save context" in t["content"] and "M" not in t["content"].replace("omitted", "")
+        assert trimmed == sum(9000 - len(t["content"]) for t in tools[:2])
+
+    def test_small_results_untouched_and_input_not_mutated(self):
+        msgs = self._msgs([1050, 1050, 1050, 1050])
+        before = [dict(m) for m in msgs]
+        out, trimmed = vc.shorten_old_tool_results(msgs)
+        assert trimmed == 0 and out == msgs
+        big = self._msgs([9000, 9000, 9000, 9000])
+        snapshot = [m.get("content") for m in big]
+        vc.shorten_old_tool_results(big)
+        assert [m.get("content") for m in big] == snapshot      # stored history unchanged
+        assert msgs == before
+
+    def test_non_string_content_skipped(self):
+        msgs = [{"role": "tool", "content": [{"type": "text", "text": "x" * 9000}]}] + \
+               [{"role": "tool", "content": "y"}] * 3
+        out, trimmed = vc.shorten_old_tool_results(msgs)
+        assert trimmed == 0 and out[0] is msgs[0]
+
+    def test_summary_reports_trimmed(self):
+        e = {"ev": "llm", "run": "r", "prompt_tokens": 0,
+             "ctx": {"system": 1, "tools": 1, "user": 1, "assistant": 1, "tool_results": 1,
+                     "n_tools": 6, "max_tool_result": 1, "trimmed": 15000}}
+        assert "old tool results trimmed: 15.0k chars over 1 calls" in vc.Tracer.summarize([e])

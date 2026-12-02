@@ -4787,6 +4787,35 @@ class AutoTestRunner:
 
 _CTX_PARTS = ("system", "tools", "user", "assistant", "tool_results")
 
+# Goal loops: tool results older than the last KEEP are shortened in the copy of
+# the history sent to the model (the stored history is not changed).
+TOOL_RESULT_KEEP_LAST = 3
+TOOL_RESULT_HEAD = 600
+TOOL_RESULT_TAIL = 400
+
+
+def shorten_old_tool_results(messages, keep_last=TOOL_RESULT_KEEP_LAST,
+                             head=TOOL_RESULT_HEAD, tail=TOOL_RESULT_TAIL):
+    """Return (messages_copy, trimmed_chars). Tool results other than the last
+    `keep_last` are cut to their first `head` and last `tail` characters.
+    Real traces showed tool results (e.g. a full 8.8k-char file read) at ~42%
+    of every later call, re-sent on each step."""
+    tool_idx = [i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), str)]
+    old = set(tool_idx[:-keep_last] if keep_last > 0 else tool_idx)
+    out, trimmed = [], 0
+    for i, m in enumerate(messages):
+        if i in old:
+            c = m["content"]
+            if len(c) > head + tail + 100:
+                omitted = len(c) - head - tail
+                note = (f"\n…[{omitted} chars of this earlier tool result omitted to save context; "
+                        f"run the tool again if you need them]…\n")
+                m = dict(m, content=c[:head] + note + c[-tail:])
+                trimmed += len(c) - len(m["content"])
+        out.append(m)
+    return out, trimmed
+
 
 def context_breakdown(messages, tools=None):
     """Size (in characters) of what one LLM call reads, split by component.
@@ -4968,9 +4997,12 @@ class Tracer:
         shares = " · ".join(f"{labels[key]} {sums[key] * 100 / grand:.0f}%" for key in _CTX_PARTS)
         first, last = total(calls[0]["ctx"]), total(calls[-1]["ctx"])
         biggest = max(int(e["ctx"].get("max_tool_result") or 0) for e in calls)
+        trimmed = sum(int(e["ctx"].get("trimmed") or 0) for e in calls)
         lines = [f"  Context per call (main agent, chars): avg {k(avg)}  ({shares})",
                  f"    first call {k(first)} → last call {k(last)}; "
                  f"{calls[-1]['ctx'].get('n_tools', '?')} tool schemas; largest tool result {k(biggest)}"]
+        if trimmed:
+            lines.append(f"    old tool results trimmed: {k(trimmed)} chars over {len(calls)} calls")
         ptok = sum(int(e.get("prompt_tokens") or 0) for e in calls)
         if ptok:
             lines.append(f"    ≈ {grand / ptok:.1f} chars per prompt token")
@@ -7913,8 +7945,17 @@ class Agent:
                 _steps = iteration + 1
                 with self._step_lock:
                     self._steps_used += 1
+                _msgs = self.session.get_messages()
+                _trimmed = 0
+                if getattr(self, "goal_watch", None):
+                    try:
+                        _msgs, _trimmed = shorten_old_tool_results(_msgs)
+                    except Exception:
+                        _msgs, _trimmed = self.session.get_messages(), 0
                 try:
-                    _ctx = context_breakdown(self.session.get_messages(), tools)
+                    _ctx = context_breakdown(_msgs, tools)
+                    if _ctx is not None and _trimmed:
+                        _ctx["trimmed"] = _trimmed
                 except Exception:
                     _ctx = None
                 _llm_t0 = time.time()
@@ -7922,7 +7963,7 @@ class Agent:
                     try:
                         response = self.client.chat(
                             model=self.config.model,
-                            messages=self.session.get_messages(),
+                            messages=_msgs,
                             tools=tools if tools else None,
                             stream=True,  # always try streaming (text + tool calls)
                         )
