@@ -1,6 +1,6 @@
 # vibe-local Improvement Roadmap
 
-> Last updated: 2026-12-01
+> Last updated: 2026-12-02
 
 ## vibe-coder: Claude Code Replacement (v0.3)
 
@@ -47,9 +47,18 @@ NEW: vibe-local.sh → vibe-coder.py (OSS) → Ollama direct
 | 6 | Trace log (`.vibe/trace.jsonl`, `/trace`, `--trace-summary`; repeated calls, Bash exit-code failures) | DONE |
 | 6 | Goal round guards: self-verify cut (3 fails), per-round step limit (`--goal-round-steps`, default 12) | DONE |
 | 6 | Anti-gaming: block `VIBE_GOAL_ROUND` tampering, flag self/harness disagreement, protect `.vibe/` memory files | DONE |
-| 7 | Failure-pattern memory across runs (per model / failure type) | TODO — waiting for real-task traces |
-| 7 | Model can declare a goal unreachable | TODO — waiting for real-task traces |
-| 7 | Lighter per-call context (tool schemas, history) — real traces show ~6–9k prompt tokens per call | TODO |
+| 6 | Trace: error excerpt from the tail; sub-agent LLM/tool calls traced and counted in the round step budget | DONE |
+| 6 | Goal pre-check: stop when the check already passes (exit 2, `--goal-allow-pass`); seed first prompt with the current failure | DONE |
+| 6 | Acceptance-criteria guard: check-like files in the goal command (+ `--goal-guard`) are write-blocked and restored before each verify | DONE |
+| 6 | Goal prompt forbids hard-coding expected values / special-casing check inputs / dropping or clamping data; file-change report (new + modified files, scratch files flagged) | DONE |
+| 7 | Context measurement per LLM call (system / tool schemas / user / assistant / tool results) | DONE |
+| 7 | Lighter goal-loop context: 6 tools only (`--goal-tools`), compact system prompt, old tool results shortened (last 3 kept) — prompt tokens −59%, LLM time −41% on the same real task | DONE |
+| 7 | Trace timing: startup, compaction, wall-time breakdown, unaccounted gaps, time waiting for permission prompts | DONE |
+| 7 | Project lessons (`.vibe/lessons.md`): failure patterns recorded per project + hand-written lessons, injected into later goal runs | DONE |
+| 7 | Model can declare a goal unreachable (`GOAL UNREACHABLE: <reason>`; honoured only if the check fails; exit 3) | DONE |
+| 8 | Warn when the verify command is weak (e.g. only `test -s` / file existence) | TODO |
+| 8 | Repeat-run measurement (same task N times) to average out run-to-run variance in traces | TODO |
+| 8 | Goal loop for the default OpenCode engine (plugin) | TODO |
 
 ### Launcher Updates
 - vibe-local.sh: Updated to use vibe-coder.py directly (no proxy)
