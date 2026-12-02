@@ -11410,3 +11410,56 @@ class TestGoalLessons:
 
     def test_lessons_file_protected_from_writes(self, tmp_path):
         assert vc._is_protected_path(str(tmp_path / ".vibe" / "lessons.md"))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Goal loop: the model can declare the goal unreachable
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestGoalUnreachable:
+
+    def test_reason_parsing(self, tmp_path):
+        gl = vc.GoalLoop("x", str(tmp_path))
+        assert gl.unreachable_reason("I tried.\nGOAL UNREACHABLE: column bedtime is not in the data") == \
+            "column bedtime is not in the data"
+        assert gl.unreachable_reason("達成不能：必要な列がありません") == "必要な列がありません"
+        assert gl.unreachable_reason("goal unreachable: lower case ok") == "lower case ok"
+        assert gl.unreachable_reason("The goal seems unreachable to me") is None
+        assert gl.unreachable_reason("GOAL UNREACHABLE:   ") is None
+        assert gl.unreachable_reason(None) is None
+
+    def test_prompt_explains_declaration(self, tmp_path):
+        p = vc.GoalLoop("x", str(tmp_path)).build_initial_prompt("t")
+        assert 'exactly "GOAL UNREACHABLE: "' in p and "Do not use this to avoid work" in p
+
+    def test_declaration_stops_loop_when_check_fails(self, tmp_path):
+        def on_run(agent, n):
+            agent.last_response_text = "GOAL UNREACHABLE: the check needs a column that does not exist"
+        agent = _FakeAgent(on_run)
+        agent.tracer = vc.Tracer(str(tmp_path))
+        lines = []
+        res = vc.GoalLoop("exit 1", str(tmp_path), max_rounds=5).run(agent, "t", printer=lines.append)
+        assert res == {"status": "unreachable", "rounds": 1}
+        assert len(agent.prompts) == 1
+        text = "\n".join(map(str, lines))
+        assert "reports the goal is unreachable" in text and "column that does not exist" in text
+        assert "round 1 UNREACHABLE" in (tmp_path / ".vibe" / "progress.md").read_text()
+        ev = vc.Tracer.load(agent.tracer.path)
+        assert any(e["ev"] == "goal_unreachable" for e in ev)
+        assert "Declared unreachable in round 1" in vc.Tracer.summarize(vc.Tracer.last_units(ev)[0])
+
+    def test_declaration_ignored_when_check_passes(self, tmp_path):
+        flag = tmp_path / "ok"
+
+        def on_run(agent, n):
+            flag.write_text("")
+            agent.last_response_text = "GOAL UNREACHABLE: I give up"
+        res = vc.GoalLoop(f"test -f {flag}", str(tmp_path)).run(_FakeAgent(on_run), "t", printer=_quiet)
+        assert res == {"status": "passed", "rounds": 1}
+
+    def test_no_declaration_keeps_looping(self, tmp_path):
+        def on_run(agent, n):
+            agent.last_response_text = f"attempt {n}"
+        agent = _FakeAgent(on_run)
+        res = vc.GoalLoop('echo "x$RANDOM"; exit 1', str(tmp_path), max_rounds=2).run(agent, "t", printer=_quiet)
+        assert res["status"] == "max_rounds" and len(agent.prompts) == 2

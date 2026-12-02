@@ -16,6 +16,15 @@ check(){ if eval "$2" &>/dev/null; then ok "$1"; else ng "$1"; fi; }
 echo "== 構文 =="
 check "vibe-local.sh 構文"            "bash -n vibe-local.sh"
 check "install.sh 構文"               "bash -n install.sh"
+# vibe-coder.py must stay importable on older Python (e.g. macOS system python):
+# no 3.12-only syntax such as backslashes inside f-string expressions.
+OLD_PY=""
+for v in python3.8 python3.9 python3.10 python3.11; do
+    command -v "$v" &>/dev/null && { OLD_PY="$v"; break; }
+done
+if [ -n "$OLD_PY" ]; then
+    check "vibe-coder.py 構文 ($OLD_PY)"   "$OLD_PY -m py_compile vibe-coder.py"
+fi
 
 echo "== テーマ =="
 check "テーマJSONが妥当 (全テーマ)"   "python3 - <<'EOF'
