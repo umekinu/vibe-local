@@ -11576,3 +11576,42 @@ class TestGoalNetworkBlock:
         assert cfg.goal_allow_network is False
         cfg._load_cli_args(["--goal-allow-network"])
         assert cfg.goal_allow_network is True
+
+
+class TestGoalNetworkInFiles:
+
+    @pytest.mark.parametrize("text", [
+        'if (!requireNamespace("rmcorr")) install.packages("rmcorr")\n',
+        'download.file("https://x/a.csv", "a.csv")\n',
+        'system("curl -sO https://x/a.csv")\n',
+        'system2("wget", "https://x")\n',
+        'import subprocess\nsubprocess.run(["curl", "-O", "https://x"])\n',
+        'import os\nos.system("pip install pandas")\n',
+        'import requests\nr = requests.get("https://x")\n',
+        '#!/bin/bash\nset -e\ncurl -sO https://x\n',
+        'd <- read.csv("https://x/a.csv")\n',
+    ])
+    def test_detected_in_content(self, text):
+        assert vc.network_code_label(text)
+
+    @pytest.mark.parametrize("text", [
+        '# Data from https://example.com (downloaded manually with curl)\nd <- read.csv("out/a.csv")\n',
+        'd <- read.csv("out/sleep_fatigue_data.csv")\nm <- lm(fatigue ~ factor(athlete) + sleep_hours, data = d)\n',
+        'cat("use curl to download\\n")\n',
+        '', None,
+    ])
+    def test_not_detected_in_content(self, text):
+        assert vc.network_code_label(text) is None
+
+    def test_agent_checks_write_edit_notebook(self):
+        a = vc.Agent.__new__(vc.Agent)
+        a.goal_watch = {"allow_network": False}
+        assert "in file content" in a._goal_network_label("Write", {"file_path": "x.R",
+                                                                     "content": 'install.packages("a")'})
+        assert a._goal_network_label("Edit", {"file_path": "x.R", "old_string": "a",
+                                               "new_string": 'download.file("https://x", "f")'})
+        assert a._goal_network_label("NotebookEdit", {"notebook_path": "n.ipynb",
+                                                       "new_source": "import requests\nrequests.get('u')"})
+        assert a._goal_network_label("Write", {"file_path": "x.R", "content": "d <- read.csv('a.csv')"}) is None
+        a.goal_watch = {"allow_network": True}
+        assert a._goal_network_label("Write", {"file_path": "x.R", "content": 'install.packages("a")'}) is None
