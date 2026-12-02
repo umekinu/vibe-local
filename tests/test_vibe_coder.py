@@ -11214,3 +11214,58 @@ class TestGoalSystemPrompt:
     def test_agent_without_session_is_fine(self, tmp_path):
         res = vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(_FakeAgent(), "t", printer=_quiet)
         assert res["status"] == "max_rounds"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Trace: time breakdown, startup span, compaction, unaccounted gaps
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestTraceTiming:
+
+    def _ev(self, sec, **kw):
+        kw.setdefault("run", "r")
+        return dict(ts=f"2026-12-02T10:00:{sec:06.3f}", **kw)
+
+    def test_breakdown_and_largest_gap(self):
+        evs = [
+            self._ev(0, ev="goal_start", group="g", startup_ms=4200),
+            self._ev(0.5, ev="goal_precheck", group="g", verify_ms=300),
+            # 20s idle, then a 5s LLM call ending at 25.5
+            self._ev(25.5, ev="llm", group="g", step=1, dur_ms=5000),
+            self._ev(26.0, ev="tool", group="g", name="Bash", dur_ms=400),
+            self._ev(29.0, ev="compact", group="g", dur_ms=3000),
+            self._ev(30.0, ev="goal_round", group="g", round=1, passed=True, verify_ms=900),
+            self._ev(30.1, ev="goal_end", group="g", status="passed", rounds=1),
+        ]
+        out = "\n".join(vc.Tracer.time_lines(evs))
+        assert "Startup (process start → first work): 4.2s" in out
+        assert "Wall time: 30.1s  (LLM 5.0s · tools 0.4s · verify 1.2s · compaction 3.0s · other 20.5s)" in out
+        assert "largest gaps: 20.0s before llm step 1" in out
+
+    def test_no_gap_line_when_accounted(self):
+        evs = [self._ev(0, ev="run_start"), self._ev(5, ev="llm", step=1, dur_ms=5000),
+               self._ev(5.1, ev="run_end", status="done")]
+        out = "\n".join(vc.Tracer.time_lines(evs))
+        assert "other 0.1s" in out and "largest gaps" not in out
+
+    def test_sub_agent_events_not_double_counted(self):
+        evs = [self._ev(0, ev="run_start"),
+               self._ev(5, ev="llm", sub="s1", step=1, dur_ms=5000),
+               self._ev(6, ev="tool", name="SubAgent", dur_ms=6000)]
+        out = "\n".join(vc.Tracer.time_lines(evs))
+        assert "LLM 0.0s · tools 6.0s" in out
+
+    def test_goal_start_records_pending_startup_once(self, tmp_path):
+        agent = _FakeAgent()
+        agent.tracer = vc.Tracer(str(tmp_path))
+        agent._pending_startup_ms = 1234
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        gs = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_start"][0]
+        assert gs["startup_ms"] == 1234 and agent._pending_startup_ms is None
+
+    def test_goal_files_records_scan_time(self, tmp_path):
+        agent = _FakeAgent()
+        agent.tracer = vc.Tracer(str(tmp_path))
+        vc.GoalLoop("exit 1", str(tmp_path), max_rounds=1).run(agent, "t", printer=_quiet)
+        gf = [e for e in vc.Tracer.load(agent.tracer.path) if e["ev"] == "goal_files"][0]
+        assert "scan_ms" in gf
